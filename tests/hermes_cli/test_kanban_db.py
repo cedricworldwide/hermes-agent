@@ -726,7 +726,7 @@ def test_stale_claim_reclaim_event_records_diagnostic_payload(
         assert payload["host_local"] is True
 
 
-def test_detect_crashed_workers_systemic_failure_fast_block(
+def test_detect_crashed_workers_systemic_failure_fast_terminal(
     kanban_home, monkeypatch,
 ):
     """When many tasks crash with the same error, trip the breaker faster."""
@@ -752,8 +752,8 @@ def test_detect_crashed_workers_systemic_failure_fast_block(
 
         for tid in task_ids:
             task = kb.get_task(conn, tid)
-            assert task.status == "blocked", (
-                f"task {tid} should be blocked (systemic), got {task.status}"
+            assert task.status == "failed", (
+                f"task {tid} should be failed (systemic), got {task.status}"
             )
 
 
@@ -976,7 +976,7 @@ def test_real_crash_still_counts_and_trips_breaker(kanban_home, monkeypatch):
             kb.detect_crashed_workers(conn)
 
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked", (
+        assert task.status == "failed", (
             f"genuine crashes should still trip the breaker, got {task.status}"
         )
 
@@ -1230,20 +1230,20 @@ def test_recompute_ready_skips_tasks_at_failure_limit(kanban_home):
             failure_limit=2,
         )
         task = kb.get_task(conn, child)
-        assert task.status == "blocked"
+        assert task.status == "timed_out"
         assert task.consecutive_failures >= 2
 
         # recompute_ready must NOT promote this task — the circuit
-        # breaker has tripped and it should stay blocked.
+        # breaker has tripped and it should stay terminal.
         promoted = kb.recompute_ready(conn)
         assert promoted == 0
-        assert kb.get_task(conn, child).status == "blocked"
+        assert kb.get_task(conn, child).status == "timed_out"
 
-        # Explicit unblock should still work and reset the counter.
-        assert kb.unblock_task(conn, child)
+        # Generic unblock cannot silently reopen an explicit terminal state.
+        assert kb.unblock_task(conn, child) is False
         task = kb.get_task(conn, child)
-        assert task.status == "ready"
-        assert task.consecutive_failures == 0
+        assert task.status == "timed_out"
+        assert task.consecutive_failures >= 2
 
 
 def test_recompute_ready_recovers_below_limit(kanban_home):
@@ -1512,6 +1512,12 @@ def test_delete_archived_task_removes_related_rows(kanban_home):
             "VALUES (?, 'telegram', '123', '', 'u', 0, 0)",
             (tid,),
         )
+        conn.execute(
+            "INSERT INTO kanban_report_outbox(event_id, task_id, event_kind, "
+            "platform, chat_id, message, created_at) "
+            "VALUES (999999, ?, 'completed', 'telegram', '123', 'done', 0)",
+            (tid,),
+        )
         conn.commit()
 
         assert kb.delete_archived_task(conn, tid) is True
@@ -1521,6 +1527,7 @@ def test_delete_archived_task_removes_related_rows(kanban_home):
         assert conn.execute("SELECT COUNT(*) FROM task_events WHERE task_id = ?", (tid,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM kanban_notify_subs WHERE task_id = ?", (tid,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM kanban_report_outbox WHERE task_id = ?", (tid,)).fetchone()[0] == 0
 
 
 def test_delete_archived_task_rejects_non_archived_rows(kanban_home):
@@ -1567,11 +1574,20 @@ def test_delete_task_removes_task_and_cascades(kanban_home):
         t = kb.create_task(conn, title="to-delete", assignee="alice")
         kb.add_comment(conn, t, "user", "comment")
         kb.add_comment(conn, t, "user", "another")
+        conn.execute(
+            "INSERT INTO kanban_report_outbox(event_id, task_id, event_kind, "
+            "platform, chat_id, message, created_at) "
+            "VALUES (999998, ?, 'status', 'telegram', '123', 'status', 0)",
+            (t,),
+        )
         assert kb.delete_task(conn, t)
         assert kb.get_task(conn, t) is None
         assert len(kb.list_comments(conn, t)) == 0
         assert len(kb.list_events(conn, t)) == 0
         assert len(kb.list_runs(conn, t)) == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM kanban_report_outbox WHERE task_id = ?", (t,),
+        ).fetchone()[0] == 0
 
 
 def test_delete_task_returns_false_for_missing_task(kanban_home):
@@ -2676,6 +2692,93 @@ def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_
         "A 'dir' child completing must trigger the parent scratch sweep"
     )
     assert child_dir.exists(), "Non-scratch 'dir' child workspace is never deleted"
+
+
+# ---------------------------------------------------------------------------
+# Shared scratch workspace — unrelated active peers (#33871)
+# ---------------------------------------------------------------------------
+
+def test_cleanup_workspace_refuses_while_unrelated_active_peer(kanban_home):
+    """A scratch workspace shared by unrelated tasks survives while any peer is active.
+
+    Regression for the gap where ``_cleanup_workspace`` only checked *linked*
+    children before ``rmtree``, but an unrelated task (no link) sharing the
+    same path would have its workspace deleted mid-flight.
+    """
+    with kb.connect() as conn:
+        a = kb.create_task(conn, title="first")
+        b = kb.create_task(conn, title="second")
+        # Share the same scratch dir — both tasks get the same workspace_path.
+        a_task = kb.get_task(conn, a)
+        shared_ws = kb.resolve_workspace(a_task)
+        kb.set_workspace_path(conn, a, shared_ws)
+        kb.set_workspace_path(conn, b, shared_ws)
+        assert shared_ws.is_dir()
+
+        # Complete the first task. The second is still 'todo' (non-terminal).
+        kb.complete_task(conn, a, result="first done")
+
+    assert shared_ws.exists(), (
+        "Shared scratch workspace must survive while an unrelated active peer "
+        "(task %s) still references it" % b
+    )
+
+
+def test_cleanup_workspace_swept_after_last_peer_completes(kanban_home):
+    """The last terminal reference to a shared scratch workspace removes it."""
+    with kb.connect() as conn:
+        a = kb.create_task(conn, title="first")
+        b = kb.create_task(conn, title="second")
+        a_task = kb.get_task(conn, a)
+        shared_ws = kb.resolve_workspace(a_task)
+        kb.set_workspace_path(conn, a, shared_ws)
+        kb.set_workspace_path(conn, b, shared_ws)
+        assert shared_ws.is_dir()
+
+        kb.complete_task(conn, a, result="first done")
+        assert shared_ws.exists(), "deferred while peer active"
+
+        kb.complete_task(conn, b, result="second done")
+
+    assert not shared_ws.exists(), (
+        "Shared scratch workspace should be removed once the last peer completes"
+    )
+
+
+def test_deferred_parent_cleanup_refuses_while_unrelated_peer(kanban_home):
+    """A deferred parent scratch cleanup must not rmtree while an unrelated peer
+    shares the path, even if all linked children are terminal.
+
+    This is the deferred-parent variant of the same gap: the parent's scratch
+    workspace was shared with an unrelated task (not linked as a child), and
+    ``_try_cleanup_parent_workspaces`` only checked linked children.
+    """
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        child = kb.create_task(conn, title="child")
+        peer = kb.create_task(conn, title="unrelated-peer")
+        kb.link_tasks(conn, parent, child)
+
+        p_task = kb.get_task(conn, parent)
+        shared_ws = kb.resolve_workspace(p_task)
+        kb.set_workspace_path(conn, parent, shared_ws)
+        # Link the unrelated peer to the same scratch path.
+        kb.set_workspace_path(conn, peer, shared_ws)
+        assert shared_ws.is_dir()
+
+        # Parent completes — deferred because child is still active.
+        kb.complete_task(conn, parent, result="handoff")
+        assert shared_ws.exists(), "deferred while child active"
+
+        # Child completes — all linked children are now terminal, but the
+        # unrelated peer is still 'todo'.  The deferred parent cleanup must
+        # NOT remove the shared workspace.
+        kb.complete_task(conn, child, result="built")
+
+    assert shared_ws.exists(), (
+        "Deferred parent scratch workspace must survive while an unrelated "
+        "active peer (task %s) still references it" % peer
+    )
 
 
 def test_is_managed_scratch_path_accepts_per_board_workspaces(kanban_home, tmp_path):

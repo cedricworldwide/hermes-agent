@@ -58,6 +58,10 @@ def _make_mock_parent(depth=0):
     parent._print_fn = None
     parent.tool_progress_callback = None
     parent.thinking_callback = None
+    parent._current_user_request = (
+        "Use two worker agents in parallel for these delegated tasks."
+    )
+    parent._current_turn_id = f"test-turn-{id(parent)}"
     return parent
 
 
@@ -1049,15 +1053,6 @@ class TestSubagentCostRollup(unittest.TestCase):
                 },
                 {
                     "task_index": 1,
-                    "status": "completed",
-                    "summary": "B",
-                    "api_calls": 2,
-                    "duration_seconds": 1.0,
-                    "_child_role": "leaf",
-                    "_child_cost_usd": 0.27,
-                },
-                {
-                    "task_index": 2,
                     "status": "failed",
                     "summary": "",
                     "error": "boom",
@@ -1069,14 +1064,14 @@ class TestSubagentCostRollup(unittest.TestCase):
             ]
             result = json.loads(
                 delegate_task(
-                    tasks=[{"goal": "A"}, {"goal": "B"}, {"goal": "C"}],
+                    tasks=[{"goal": "A"}, {"goal": "C"}],
                     parent_agent=parent,
                 )
             )
 
-        # 0.15 + 0.27 + 0.03 even though one child failed — the API calls it
+        # 0.15 + 0.03 even though one child failed — the API calls it
         # made before failing still cost money.
-        self.assertAlmostEqual(parent.session_estimated_cost_usd, 0.45, places=6)
+        self.assertAlmostEqual(parent.session_estimated_cost_usd, 0.18, places=6)
         # cost_source promoted from "none" since the parent had no direct spend.
         self.assertEqual(parent.session_cost_source, "subagent")
         self.assertEqual(parent.session_cost_status, "estimated")
@@ -2802,6 +2797,10 @@ def _make_role_mock_child():
     mock_child.session_prompt_tokens = 0
     mock_child.session_completion_tokens = 0
     mock_child.model = "test"
+    mock_child._current_user_request = (
+        "Use two worker agents in parallel for these delegated tasks."
+    )
+    mock_child._current_turn_id = f"test-turn-{id(mock_child)}"
     return mock_child
 
 
@@ -2945,8 +2944,8 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
     def test_batch_mode_per_task_role_override(self, mock_cfg, mock_creds):
         """Per-task role beats top-level; no top-level role → "leaf".
 
-        tasks=[{role:'orchestrator'},{role:'leaf'},{}] → first gets
-        delegation, second and third don't.  Requires max_spawn_depth>=2
+        tasks=[{role:'orchestrator'},{role:'leaf'}] → first gets
+        delegation and second doesn't. Requires max_spawn_depth>=2
         (raised explicitly here) since the new default is 1 (flat).
         """
         mock_creds.return_value = {
@@ -2967,13 +2966,11 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
                 tasks=[
                     {"goal": "A", "role": "orchestrator"},
                     {"goal": "B", "role": "leaf"},
-                    {"goal": "C"},  # no role → falls back to top_role (leaf)
                 ],
                 parent_agent=parent,
             )
         self.assertIn("delegation", built_toolsets[0])
         self.assertNotIn("delegation", built_toolsets[1])
-        self.assertNotIn("delegation", built_toolsets[2])
 
     @patch("tools.delegate_tool._resolve_delegation_credentials")
     @patch("tools.delegate_tool._load_config",

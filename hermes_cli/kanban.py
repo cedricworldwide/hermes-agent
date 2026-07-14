@@ -638,6 +638,15 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="Emit machine-readable JSON result",
     )
 
+    p_cancel = sub.add_parser(
+        "cancel", help="Cancel one or more nonterminal tasks",
+    )
+    p_cancel.add_argument("task_ids", nargs="+")
+    p_cancel.add_argument(
+        "--reason", default=None,
+        help="Optional concise cancellation reason recorded in the event trail",
+    )
+
     p_archive = sub.add_parser("archive", help="Archive one or more tasks")
     p_archive.add_argument("task_ids", nargs="*",
                            help="Task ids to archive (default mode)")
@@ -981,6 +990,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "schedule": _cmd_schedule,
             "unblock":  _cmd_unblock,
             "promote":  _cmd_promote,
+            "cancel":   _cmd_cancel,
             "archive":  _cmd_archive,
             "tail":     _cmd_tail,
             "dispatch": _cmd_dispatch,
@@ -2170,6 +2180,19 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     return 0 if not failed else 1
 
 
+def _cmd_cancel(args: argparse.Namespace) -> int:
+    failed: list[str] = []
+    reason = (getattr(args, "reason", None) or "").strip() or None
+    with kb.connect_closing() as conn:
+        for tid in args.task_ids:
+            if not kb.cancel_task(conn, tid, reason=reason):
+                failed.append(tid)
+                print(f"cannot cancel {tid} (missing or already terminal)", file=sys.stderr)
+            else:
+                print(f"Cancelled {tid}" + (f": {reason}" if reason else ""))
+    return 0 if not failed else 1
+
+
 def _cmd_archive(args: argparse.Namespace) -> int:
     ids = list(args.task_ids or [])
     purge_ids = list(getattr(args, "purge_ids", None) or [])
@@ -2295,7 +2318,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     print(f"Stale:        {len(res.stale)}")
     if res.stale:
         print(f"  {', '.join(res.stale)}")
-    print(f"Auto-blocked: {len(res.auto_blocked)}")
+    # ``auto_blocked`` is retained as an API compatibility field; exhausted
+    # tasks now enter an explicit failed/timed_out terminal state.
+    print(f"Terminalized: {len(res.auto_blocked)}")
     if res.auto_blocked:
         print(f"  {', '.join(res.auto_blocked)}")
     print(f"Promoted:     {res.promoted}")
@@ -2351,7 +2376,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             "    kanban:\n"
             "      dispatch_in_gateway: true      # default\n"
             "      dispatch_interval_seconds: 60\n"
-            "      failure_limit: 2              # consecutive non-success attempts before auto-block\n"
+            "      failure_limit: 2              # attempts before failed/timed_out terminal state\n"
             "\n"
             "Running both the gateway AND this standalone daemon will\n"
             "race for claims. If you truly need the old standalone\n"
@@ -2385,8 +2410,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
     # Health telemetry: warn when every tick finds ready work but fails to
     # spawn any worker. Catches broken profiles, PATH drift, missing venv,
-    # credential loss — cases where the per-task circuit breaker auto-blocks
-    # each task quietly but the operator has no signal that the dispatcher
+    # credential loss — cases where the per-task circuit breaker terminalizes
+    # each task but the operator has no signal that the dispatcher
     # itself is dysfunctional.
     HEALTH_WINDOW = 6  # ticks (default 30s at interval=5)
     health_state = {"bad_ticks": 0, "last_warn_at": 0}
@@ -2427,7 +2452,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
                 f"reclaimed={res.reclaimed} crashed={len(res.crashed)} "
                 f"timed_out={len(res.timed_out)} stale={len(res.stale)} "
                 f"promoted={res.promoted} spawned={len(res.spawned)} "
-                f"auto_blocked={len(res.auto_blocked)}",
+                f"terminalized={len(res.auto_blocked)}",
                 flush=True,
             )
 
@@ -2520,7 +2545,10 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         print(json.dumps(stats, indent=2, ensure_ascii=False))
         return 0
     print("By status:")
-    for k in ("triage", "todo", "scheduled", "ready", "running", "blocked", "done"):
+    for k in (
+        "triage", "todo", "scheduled", "ready", "running", "blocked",
+        "done", "failed", "timed_out", "cancelled",
+    ):
         print(f"  {k:8s}  {stats['by_status'].get(k, 0)}")
     if stats["by_assignee"]:
         print("\nBy assignee:")
@@ -2530,6 +2558,21 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     age = stats["oldest_ready_age_seconds"]
     if age is not None:
         print(f"\nOldest ready task age: {int(age)}s")
+    health = stats["orchestration"]
+    print("\nOrchestration health:")
+    print(
+        "  requests={requests} cards/request(avg/max)="
+        "{cards_per_request_avg}/{cards_per_request_max} "
+        "depth={max_orchestration_depth} retries={retry_attempts} "
+        "open_runs={open_runs}".format(**health)
+    )
+    outbox = health["report_outbox"]
+    print(
+        "  reports pending={pending} sending={sending} delivered={delivered} "
+        "wake_pending={wake_pending}".format(**outbox)
+    )
+    if health["alarms"]:
+        print(f"  alarms={','.join(health['alarms'])}")
     return 0
 
 

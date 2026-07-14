@@ -2868,12 +2868,22 @@ class AIAgent:
             # in those stubs.
             existing = getattr(self, "_pending_steer", None)
             self._pending_steer = (existing + "\n" + cleaned) if existing else cleaned
+            current = getattr(self, "_current_user_request", "")
+            self._current_user_request = (
+                current + "\n" + cleaned
+                if isinstance(current, str) and current else cleaned
+            )
             return True
         with _lock:
             if self._pending_steer:
                 self._pending_steer = self._pending_steer + "\n" + cleaned
             else:
                 self._pending_steer = cleaned
+            current = getattr(self, "_current_user_request", "")
+            self._current_user_request = (
+                current + "\n" + cleaned
+                if isinstance(current, str) and current else cleaned
+            )
         return True
 
     def _drain_pending_steer(self) -> Optional[str]:

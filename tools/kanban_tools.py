@@ -29,6 +29,7 @@ through the board.
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import os
 from typing import Any, Optional
@@ -91,6 +92,23 @@ def _check_kanban_orchestrator_mode() -> bool:
     if os.environ.get("HERMES_KANBAN_TASK"):
         return False
     return _profile_has_kanban_toolset()
+
+
+def _check_kanban_create_mode() -> bool:
+    """Expose card creation only to orchestrators unless explicitly enabled.
+
+    Lifecycle tools remain available to workers so they can complete/block
+    their own card. Follow-up creation is a separate authority and defaults
+    off to prevent recursive request expansion.
+    """
+    if not os.environ.get("HERMES_KANBAN_TASK"):
+        return _profile_has_kanban_toolset()
+    try:
+        cfg = load_config() or {}
+        kcfg = cfg.get("kanban") or {}
+        return bool(kcfg.get("workers_can_create_cards", False))
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -158,8 +176,8 @@ def _enforce_worker_task_ownership(tid: str) -> Optional[str]:
     if tid != env_tid:
         return tool_error(
             f"worker is scoped to task {env_tid}; refusing to mutate "
-            f"{tid}. Use kanban_comment to hand off information to other "
-            f"tasks, or kanban_create to spawn follow-up work."
+            f"{tid}. Keep this run scoped to its assigned card and include "
+            f"cross-task findings in your own structured handoff."
         )
     return None
 
@@ -617,10 +635,9 @@ def _handle_complete(args: dict, **kw) -> str:
                 if verdict != "done":
                     return tool_error(
                         f"Goal completion rejected by judge: {reason}. "
-                        f"To proceed, either: (1) provide explicit acceptance "
-                        f"evidence in your summary matching the task's criteria, "
-                        f"or (2) create continuation tasks with parents=[{tid}] "
-                        f"and keep this task alive."
+                        f"Provide explicit acceptance evidence in your summary "
+                        f"matching the assigned task's criteria, or block the "
+                        f"task with the unmet requirement."
                     )
 
             try:
@@ -1058,10 +1075,10 @@ def _handle_attachments(args: dict, **kw) -> str:
 
 
 def _handle_create(args: dict, **kw) -> str:
-    """Create a child task. Orchestrator workers use this to fan out.
+    """Create a bounded durable task from a top-level orchestrator session.
 
-    ``parents`` can be a list of task ids; dependency-gated promotion
-    works as usual.
+    Dispatcher workers do not receive this capability unless an operator
+    explicitly enables it. ``parents`` can be a list of dependency task ids.
     """
     title = args.get("title")
     if not title or not str(title).strip():
@@ -1121,6 +1138,45 @@ def _handle_create(args: dict, **kw) -> str:
     try:
         kb, conn = _connect(board=board)
         try:
+            cfg = load_config() or {}
+            kcfg = cfg.get("kanban") or {}
+            is_worker = bool(os.environ.get("HERMES_KANBAN_TASK"))
+            if is_worker and not bool(kcfg.get("workers_can_create_cards", False)):
+                return tool_error(
+                    "Worker-created cards are disabled. Complete or block the "
+                    "current card with a structured handoff; the request owner "
+                    "decides whether follow-up work is authorized."
+                )
+
+            parent_agent = kw.get("parent_agent")
+            request_id = None
+            orchestration_depth = 0
+            root_task_id = None
+            request_card_limit = min(
+                6, max(1, int(kcfg.get("max_cards_per_request", 6) or 6))
+            )
+            max_dependency_depth = min(
+                3, max(1, int(kcfg.get("max_dependency_depth", 3) or 3))
+            )
+            if parent_agent is not None and not is_worker:
+                from agent.orchestration_policy import (
+                    assess_request,
+                    current_request_text,
+                    request_budget_key,
+                )
+                ocfg = cfg.get("orchestration") or {}
+                decision = assess_request(
+                    current_request_text(parent_agent),
+                    config=ocfg if isinstance(ocfg, dict) else {},
+                )
+                if not decision.allow_durable_cards:
+                    return tool_error(
+                        "Durable card creation denied by the current-request "
+                        f"gate: {decision.reason}. The current user turn must "
+                        "explicitly authorize Kanban/background/cross-profile work."
+                    )
+                request_id = request_budget_key(parent_agent)
+
             # Inherit the spawning worker's own task workspace when the
             # caller didn't specify one (see resolution note above).
             if _inherit_workspace:
@@ -1134,6 +1190,37 @@ def _handle_create(args: dict, **kw) -> str:
                         # whole subtree shares one repo + branch convention.
                         if project_id is None and _self_task.project_id:
                             project_id = _self_task.project_id
+                        request_id = _self_task.request_id
+                        root_task_id = _self_task.root_task_id or _self_task.id
+                        orchestration_depth = int(_self_task.orchestration_depth or 0) + 1
+            # Operator-controlled defaults are ceilings, not suggestions the
+            # model can silently raise per call.
+            if max_runtime_seconds is None:
+                max_runtime_seconds = int(kcfg.get("default_max_runtime_seconds", 7200) or 7200)
+            max_runtime_seconds = min(
+                int(max_runtime_seconds),
+                int(kcfg.get("default_max_runtime_seconds", 7200) or 7200),
+            )
+            if goal_max_turns is None:
+                goal_max_turns = int(kcfg.get("default_goal_max_turns", 30) or 30)
+            goal_max_turns = min(
+                int(goal_max_turns),
+                int(kcfg.get("default_goal_max_turns", 30) or 30),
+            )
+            if not idempotency_key and request_id:
+                material = json.dumps(
+                    {
+                        "request": request_id,
+                        "title": str(title).strip(),
+                        "assignee": str(assignee).strip().casefold(),
+                        "parents": sorted(str(p) for p in parents),
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                idempotency_key = "request:" + hashlib.sha256(
+                    material.encode("utf-8")
+                ).hexdigest()
             new_tid = kb.create_task(
                 conn,
                 title=str(title).strip(),
@@ -1159,6 +1246,11 @@ def _handle_create(args: dict, **kw) -> str:
                 initial_status=str(initial_status),
                 created_by=os.environ.get("HERMES_PROFILE") or "worker",
                 session_id=session_id,
+                request_id=request_id,
+                root_task_id=root_task_id,
+                orchestration_depth=orchestration_depth,
+                request_card_limit=request_card_limit if request_id else None,
+                max_dependency_depth=max_dependency_depth,
             )
             new_task = kb.get_task(conn, new_tid)
             subscribed = _maybe_auto_subscribe(conn, new_tid)
@@ -1252,6 +1344,7 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
             platform = "tui"
             chat_id = session_key
         thread_id = get_session_env("HERMES_SESSION_THREAD_ID", "") or None
+        chat_type = get_session_env("HERMES_SESSION_CHAT_TYPE", "") or "group"
         user_id = get_session_env("HERMES_SESSION_USER_ID", "") or None
         notifier_profile = (
             get_session_env("HERMES_SESSION_PROFILE", "")
@@ -1263,6 +1356,7 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
         _kb.add_notify_sub(
             conn, task_id=task_id,
             platform=platform, chat_id=chat_id,
+            chat_type=chat_type,
             thread_id=thread_id, user_id=user_id,
             notifier_profile=notifier_profile,
         )
@@ -1399,7 +1493,8 @@ KANBAN_LIST_SCHEMA = {
                 "type": "string",
                 "enum": [
                     "triage", "todo", "ready", "running",
-                    "blocked", "done", "archived",
+                    "blocked", "done", "failed", "timed_out",
+                    "cancelled", "archived",
                 ],
                 "description": "Optional task status filter.",
             },
@@ -1715,12 +1810,10 @@ KANBAN_ATTACHMENTS_SCHEMA = {
 KANBAN_CREATE_SCHEMA = {
     "name": "kanban_create",
     "description": (
-        "Create a new kanban task, optionally as a child of the current "
-        "one (pass the current task id in ``parents``). Used by "
-        "orchestrator workers to fan out — decompose work into child "
-        "tasks with specific assignees, link them into a pipeline, "
-        "then complete your own task. The dispatcher picks up the new "
-        "tasks on its next tick and spawns the assigned profiles."
+        "Create one bounded durable Kanban task from a top-level orchestrator "
+        "session when the current user request explicitly calls for persistent "
+        "or cross-profile work. The dispatcher picks up the assigned task on "
+        "its next tick. Worker card creation is disabled by default."
     ),
     "parameters": {
         "type": "object",
@@ -2002,7 +2095,7 @@ registry.register(
     toolset="kanban",
     schema=KANBAN_CREATE_SCHEMA,
     handler=_handle_create,
-    check_fn=_check_kanban_mode,
+    check_fn=_check_kanban_create_mode,
     emoji="➕",
 )
 
@@ -2020,6 +2113,6 @@ registry.register(
     toolset="kanban",
     schema=KANBAN_LINK_SCHEMA,
     handler=_handle_link,
-    check_fn=_check_kanban_mode,
+    check_fn=_check_kanban_orchestrator_mode,
     emoji="🔗",
 )

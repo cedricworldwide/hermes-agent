@@ -37,23 +37,24 @@ def _resolve_auto_decompose_settings(
     intend reaches for this flag to halt it, and a stale boot-captured value
     silently ignoring that change is the bug reported in #49638.
 
-    Fails **safe**: if the config read raises, return ``(False, 3)`` — a
+    Fails **safe**: if the config read raises, return ``(False, 1)`` — a
     transient read error must never re-enable a feature the user turned off,
     nor fall back to the burst-prone default-on behaviour. ``per_tick`` is
-    clamped to ``>= 1``.
+    clamped to one task.
     """
     try:
         cfg = load_config()
     except Exception:
-        return False, 3
+        return False, 1
     kcfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
-    enabled = bool(kcfg.get("auto_decompose", True))
+    # Safety default is off: a triage card is not authorization to spend API
+    # budget or launch a graph. Operators must opt in explicitly.
+    enabled = bool(kcfg.get("auto_decompose", False))
     try:
-        per_tick = int(kcfg.get("auto_decompose_per_tick", 3) or 3)
+        per_tick = int(kcfg.get("auto_decompose_per_tick", 1) or 1)
     except (TypeError, ValueError):
-        per_tick = 3
-    if per_tick < 1:
         per_tick = 1
+    per_tick = min(1, max(1, per_tick))
     return enabled, per_tick
 
 
@@ -113,475 +114,476 @@ class GatewayKanbanWatchersMixin:
     """Kanban watcher / notifier / dispatcher loops for GatewayRunner."""
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
-        """Poll ``kanban_notify_subs`` and deliver terminal events to users.
+        """Stage terminal reports durably, then deliver them at least once.
 
-        For each subscription row, fetches ``task_events`` newer than the
-        stored cursor with kind in the terminal set (``completed``,
-        ``blocked``, ``gave_up``, ``crashed``, ``timed_out``). Sends one
-        message per new event to ``(platform, chat_id, thread_id)``,
-        then advances the cursor. When a task reaches a terminal state
-        (``completed`` / ``archived``), the subscription is removed.
-
-        Runs in the gateway event loop; all SQLite work is pushed to a
-        thread via ``asyncio.to_thread`` so the loop never blocks on the
-        WAL lock. Failures in one tick don't stop subsequent ticks.
-
-        **Multi-board:** iterates every board discovered on disk per
-        tick. Subscriptions live inside each board's own DB and cannot
-        cross boards, so delivery semantics are unchanged — this is
-        purely a fan-out of the single-DB poll.
+        Collection and delivery are deliberately separate transactions. The
+        subscription cursor advances only with an outbox insert; adapter
+        success is acknowledged later. A process crash at any point therefore
+        leaves either an unseen event or a replayable outbox row.
         """
-        # Gate: only the dispatch-owning gateway opens kanban DBs for notifier polling.
-        # Non-dispatch gateways have no subscriptions to deliver — all kanban state lives
-        # in the dispatch owner's per-board DBs. This prevents N-gateway -shm contention.
-        # TODO: gate per-board when per-board dispatcher_owner tracking lands.
         try:
             from hermes_cli.config import load_config as _load_config
+            from hermes_cli import kanban_db as _kb
+            from gateway.config import Platform as _Platform
+            from agent.redact import redact_sensitive_text
         except Exception:
-            logger.warning("kanban notifier: config loader unavailable; disabled")
+            logger.warning("kanban notifier: dependencies unavailable; disabled")
             return
-        env_override = os.environ.get("HERMES_KANBAN_DISPATCH_IN_GATEWAY", "").strip().lower()
+        env_override = os.environ.get(
+            "HERMES_KANBAN_DISPATCH_IN_GATEWAY", ""
+        ).strip().lower()
         if env_override in {"0", "false", "no", "off"}:
-            logger.info("kanban notifier: disabled via HERMES_KANBAN_DISPATCH_IN_GATEWAY env")
             return
         try:
-            cfg = _load_config()
+            cfg = _load_config() or {}
         except Exception as exc:
             logger.warning("kanban notifier: cannot load config (%s); disabled", exc)
             return
-        kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
-        if not kanban_cfg.get("dispatch_in_gateway", True):
-            logger.info(
-                "kanban notifier: disabled via config kanban.dispatch_in_gateway=false"
-            )
+        kcfg = cfg.get("kanban") or {}
+        if not kcfg.get("dispatch_in_gateway", True):
             return
-        from gateway.config import Platform as _Platform
-        try:
-            from hermes_cli import kanban_db as _kb
-        except Exception:
-            logger.warning("kanban notifier: kanban_db not importable; notifier disabled")
-            return
-
-        # "status" covers dashboard drag-drop and `_set_status_direct()`
-        # writes — surface those transitions to subscribers too.
-        TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked")
-        # Subscriptions are removed only when the task reaches a truly final
-        # status (done / archived). We used to also unsub on any terminal
-        # event kind (gave_up / crashed / timed_out / blocked), but that
-        # silently dropped the user out of the loop whenever the dispatcher
-        # respawned the task: a worker that crashes, gets reclaimed, runs
-        # again, and crashes a second time would only notify on the first
-        # crash because the subscription was deleted after the first event.
-        # Same shape as the reblock-after-unblock cycle that PR #22941
-        # fixed for `blocked`. Keeping the subscription alive until the
-        # task is genuinely done lets the cursor (advanced atomically by
-        # claim_unseen_events_for_sub) handle dedup, and any retry-loop
-        # event reaches the user.
-        # Per-subscription send-failure counter. Adapter.send raising
-        # means the chat is dead (deleted, bot kicked, etc.) — after N
-        # consecutive send failures the sub is dropped so we don't spin
-        # against a dead chat every 5 seconds forever.
-        MAX_SEND_FAILURES = 3
-        sub_fail_counts: dict[tuple, int] = getattr(
-            self, "_kanban_sub_fail_counts", {}
-        )
-        self._kanban_sub_fail_counts = sub_fail_counts
+        batch_size = min(100, max(1, int(kcfg.get("report_batch_size", 25) or 25)))
+        # A fresh deployment may discover many legacy events behind old
+        # subscription cursors. Deliver their concise reports, but do not turn
+        # that historical backlog into a burst of synthetic agent turns. The
+        # grace window still covers events emitted immediately before restart.
+        wake_cutoff = int(time.time()) - 60
         notifier_profile = getattr(self, "_kanban_notifier_profile", None)
         if not notifier_profile:
             notifier_profile = self._active_profile_name()
             self._kanban_notifier_profile = notifier_profile
 
-        # Initial delay so the gateway can finish wiring adapters.
-        await asyncio.sleep(5)
+        visible_kinds = (
+            "completed", "failed", "blocked", "gave_up", "crashed",
+            "timed_out", "status", "archived", "unblocked", "cancelled",
+        )
 
+        def _boards() -> list[str]:
+            try:
+                metas = _kb.list_boards(include_archived=False)
+            except Exception:
+                metas = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            slugs: list[str] = []
+            seen: set[str] = set()
+            for meta in metas:
+                slug = meta.get("slug") or _kb.DEFAULT_BOARD
+                try:
+                    path = str(_kb.kanban_db_path(slug).resolve())
+                except Exception:
+                    path = f"slug:{slug}"
+                if path in seen:
+                    continue
+                seen.add(path)
+                slugs.append(slug)
+            return slugs
+
+        def _collect() -> list[dict]:
+            deliveries: list[dict] = []
+            for slug in _boards():
+                try:
+                    conn = _kb.connect(board=slug)
+                except Exception:
+                    logger.debug("kanban notifier: cannot open board %s", slug)
+                    continue
+                try:
+                    for sub in _kb.list_notify_subs(conn):
+                        owner = sub.get("notifier_profile") or None
+                        if owner and owner != notifier_profile:
+                            owner_adapters = getattr(
+                                self, "_profile_adapters", {}
+                            ).get(owner)
+                            if not owner_adapters:
+                                continue
+                        old_cursor = int(sub.get("last_event_id") or 0)
+                        cursor, events = _kb.unseen_events_for_sub(
+                            conn,
+                            task_id=sub["task_id"],
+                            platform=sub["platform"],
+                            chat_id=sub["chat_id"],
+                            thread_id=sub.get("thread_id") or "",
+                            kinds=visible_kinds,
+                        )
+                        if events:
+                            deliveries.append({
+                                "board": slug,
+                                "sub": sub,
+                                "old_cursor": old_cursor,
+                                "cursor": cursor,
+                                "events": events,
+                                "task": _kb.get_task(conn, sub["task_id"]),
+                            })
+                finally:
+                    conn.close()
+            return deliveries
+
+        def _format_event(d: dict, ev: Any) -> Optional[dict]:
+            sub = d["sub"]
+            task = d["task"]
+            kind = ev.kind
+            title = (task.title if task else sub["task_id"])[:120]
+            board_tag = f"[{d['board']}] " if d.get("board") else ""
+            who = task.assignee if task and task.assignee else None
+            tag = f"@{who} " if who else ""
+            payload = ev.payload if isinstance(ev.payload, dict) else {}
+            if kind == "completed":
+                summary = str(payload.get("summary") or "").strip()
+                if not summary and task and task.result:
+                    summary = str(task.result).strip()
+                first = summary.splitlines()[0][:200] if summary else ""
+                suffix = f"\n{first}" if first else ""
+                msg = f"✔ {board_tag}{tag}Kanban {sub['task_id']} done — {title}{suffix}"
+            elif kind == "failed":
+                reason = str(payload.get("reason") or "worker attempts exhausted")[:160]
+                msg = f"✖ {board_tag}{tag}Kanban {sub['task_id']} failed: {reason}"
+            elif kind == "cancelled":
+                msg = f"■ {board_tag}{tag}Kanban {sub['task_id']} cancelled"
+            elif kind == "blocked":
+                reason = str(payload.get("reason") or "")[:160]
+                msg = f"⏸ {board_tag}{tag}Kanban {sub['task_id']} blocked"
+                if reason:
+                    msg += f": {reason}"
+            elif kind == "gave_up":
+                terminal = str(payload.get("terminal_status") or "failed")
+                msg = (
+                    f"✖ {board_tag}{tag}Kanban {sub['task_id']} gave up "
+                    f"after its bounded attempts ({terminal})"
+                )
+            elif kind == "crashed":
+                msg = f"✖ {board_tag}{tag}Kanban {sub['task_id']} worker crashed; retry bounded"
+            elif kind == "timed_out":
+                limit = int(payload.get("limit_seconds") or 0)
+                msg = f"⏱ {board_tag}{tag}Kanban {sub['task_id']} attempt timed out"
+                if limit:
+                    msg += f" ({limit}s)"
+            elif kind == "status":
+                msg = f"🔄 {board_tag}{tag}Kanban {sub['task_id']} → {payload.get('status', '')}"
+            else:
+                # archived/unblocked are cursor-visible but intentionally quiet.
+                return None
+
+            msg = redact_sensitive_text(msg, force=True)
+            send_metadata: dict[str, Any] = {}
+            if sub.get("thread_id"):
+                send_metadata["thread_id"] = sub["thread_id"]
+            terminal = bool(
+                task and task.status in _kb.TERMINAL_STATUSES
+            )
+            internal = {
+                "send_metadata": send_metadata,
+                "event_payload": payload,
+                "task_terminal": terminal,
+            }
+            wake_payload = None
+            wake_kinds = {
+                "completed", "failed", "gave_up", "crashed", "timed_out",
+                "blocked", "cancelled",
+            }
+            session_id = getattr(task, "session_id", None) if task else None
+            if (
+                kind in wake_kinds
+                and session_id
+                and int(ev.created_at or 0) >= wake_cutoff
+            ):
+                wake_payload = {
+                    "session_id": session_id,
+                    "message": redact_sensitive_text(
+                        f"Kanban task {sub['task_id']} emitted {kind}. "
+                        "Inspect durable run evidence, aggregate the request, "
+                        "and report the bounded outcome to the user.",
+                        force=True,
+                    ),
+                }
+            return {
+                "event_id": int(ev.id),
+                "event_kind": kind,
+                "message": msg,
+                "metadata": internal,
+                "wake_payload": wake_payload,
+            }
+
+        def _stage(d: dict, reports: list[dict]) -> bool:
+            conn = _kb.connect(board=d["board"])
+            try:
+                return _kb.stage_reports_for_sub(
+                    conn,
+                    sub=d["sub"],
+                    old_cursor=d["old_cursor"],
+                    new_cursor=d["cursor"],
+                    reports=reports,
+                )
+            finally:
+                conn.close()
+
+        await asyncio.sleep(5)
+        last_health_log = 0.0
         while self._running:
             try:
-                def _collect():
-                    deliveries: list[dict] = []
-                    active_platforms = {
-                        getattr(platform, "value", str(platform)).lower()
-                        for platform in self.adapters.keys()
-                    }
-                    if not active_platforms:
-                        logger.debug("kanban notifier: no connected adapters; skipping tick")
-                        return deliveries
+                deliveries = await asyncio.to_thread(_collect)
+                for delivery in deliveries:
+                    reports = [
+                        report
+                        for ev in delivery["events"]
+                        if (report := _format_event(delivery, ev)) is not None
+                    ]
+                    await asyncio.to_thread(_stage, delivery, reports)
 
-                    # Enumerate every board on disk, but poll each resolved DB
-                    # path once. Multiple slugs can point at the same DB when
-                    # HERMES_KANBAN_DB pins the board path; without this guard
-                    # one gateway could collect the same subscription/event
-                    # more than once before advancing the cursor.
-                    try:
-                        boards = _kb.list_boards(include_archived=False)
-                    except Exception:
-                        boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
-                    seen_db_paths: set[str] = set()
-                    for board_meta in boards:
-                        slug = board_meta.get("slug") or _kb.DEFAULT_BOARD
-                        db_path = board_meta.get("db_path")
-                        try:
-                            resolved_db_path = str(Path(db_path).expanduser().resolve()) if db_path else str(_kb.kanban_db_path(slug).resolve())
-                        except Exception:
-                            resolved_db_path = f"slug:{slug}"
-                        if resolved_db_path in seen_db_paths:
-                            logger.debug(
-                                "kanban notifier: skipping duplicate board slug %s for DB %s",
-                                slug, resolved_db_path,
+                delivery_routes: set[tuple[str, Optional[str]]] = set()
+                for platform in getattr(self, "adapters", {}).keys():
+                    if self._kanban_delivery_adapter(platform, None) is None:
+                        continue
+                    name = getattr(platform, "value", str(platform)).lower()
+                    delivery_routes.add((name, None))
+                    delivery_routes.add((name, notifier_profile))
+                for profile, mapping in getattr(
+                    self, "_profile_adapters", {},
+                ).items():
+                    if not isinstance(mapping, dict):
+                        continue
+                    for platform in mapping.keys():
+                        if self._kanban_delivery_adapter(
+                            platform, str(profile),
+                        ) is None:
+                            continue
+                        name = getattr(platform, "value", str(platform)).lower()
+                        delivery_routes.add((name, str(profile)))
+                for slug in _boards():
+                    await self._drain_kanban_report_outbox(
+                        _kb, _Platform, slug, delivery_routes, batch_size,
+                    )
+                    await self._drain_kanban_wake_outbox(
+                        _kb, _Platform, slug, delivery_routes, batch_size,
+                    )
+                    now_mono = time.monotonic()
+                    if now_mono - last_health_log >= 300:
+                        health = await asyncio.to_thread(
+                            self._kanban_outbox_health, _kb, slug,
+                        )
+                        if health["pending"] or health["sending"] or health["wake_pending"]:
+                            logger.info(
+                                "kanban outbox health [%s]: pending=%d sending=%d "
+                                "wake_pending=%d oldest_pending_seconds=%d",
+                                slug, health["pending"], health["sending"],
+                                health["wake_pending"],
+                                health["oldest_pending_age_seconds"],
                             )
-                            continue
-                        seen_db_paths.add(resolved_db_path)
+                        last_health_log = now_mono
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("kanban notifier: durable outbox tick failed")
+            slept = 0.0
+            while slept < max(1.0, interval) and self._running:
+                step = min(1.0, max(1.0, interval) - slept)
+                await asyncio.sleep(step)
+                slept += step
+
+    @staticmethod
+    def _kanban_outbox_health(kb, board: str) -> dict:
+        conn = kb.connect(board=board)
+        try:
+            return kb.report_outbox_health(conn)
+        finally:
+            conn.close()
+
+    def _kanban_delivery_adapter(
+        self, platform, profile: Optional[str] = None,
+    ):
+        """Resolve the exact live adapter that owns an outbox route.
+
+        Subscriptions stamp the configured active profile name, while the
+        authorization resolver represents that profile with ``None`` and uses
+        explicit names only for secondary-profile registries. Normalize that
+        one representation difference, then keep all other routing fail-closed
+        through the shared authorization chokepoint.
+        """
+        owner = (profile or "").strip() or None
+        active = getattr(self, "_kanban_notifier_profile", None)
+        if owner and active and owner == active:
+            owner = None
+        return self._authorization_adapter(platform, owner)
+
+    @staticmethod
+    def _claim_kanban_report(
+        kb, board: str, routes: set[tuple[str, Optional[str]]],
+    ) -> Optional[dict]:
+        conn = kb.connect(board=board)
+        try:
+            return kb.claim_next_report(conn, delivery_routes=routes)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _finish_kanban_report(
+        kb, board: str, row: dict, *, error: Optional[str] = None,
+    ) -> bool:
+        conn = kb.connect(board=board)
+        try:
+            if error is None:
+                return kb.ack_report_delivery(
+                    conn, row["id"], row["claim_token"],
+                )
+            return kb.fail_report_delivery(
+                conn, row["id"], row["claim_token"], error,
+            )
+        finally:
+            conn.close()
+
+    async def _drain_kanban_report_outbox(
+        self, kb, Platform, board: str,
+        routes: set[tuple[str, Optional[str]]], batch_size: int,
+    ) -> None:
+        from agent.redact import redact_sensitive_text
+
+        for _ in range(batch_size):
+            row = await asyncio.to_thread(
+                self._claim_kanban_report, kb, board, routes,
+            )
+            if row is None:
+                return
+            try:
+                platform = Platform(str(row["platform"]).lower())
+                adapter = self._kanban_delivery_adapter(
+                    platform, row.get("notifier_profile") or None,
+                )
+                if adapter is None:
+                    raise RuntimeError("delivery adapter unavailable")
+                internal = row.get("metadata") or {}
+                send_metadata = internal.get("send_metadata") or {}
+                result = await adapter.send(
+                    row["chat_id"], row["message"], metadata=send_metadata,
+                )
+                if result is not None and getattr(result, "success", True) is False:
+                    detail = getattr(result, "error", None) or "send returned success=False"
+                    raise RuntimeError(str(detail))
+                acked = await asyncio.to_thread(
+                    self._finish_kanban_report, kb, board, row,
+                )
+                if not acked:
+                    continue
+                if row.get("event_kind") == "completed":
+                    try:
+                        conn = kb.connect(board=board)
                         try:
-                            conn = _kb.connect(board=slug)
-                        except Exception as exc:
-                            logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
-                            continue
-                        try:
-                            # `connect()` runs the schema + idempotent migration
-                            # on first open per process, so an explicit
-                            # `init_db()` here would be redundant. Worse:
-                            # `init_db()` deliberately busts the per-process
-                            # cache and re-runs the migration on a *second*
-                            # connection, which races the first and used to
-                            # log a benign but noisy `duplicate column name`
-                            # traceback (and intermittent "database is locked"
-                            # — issue #21378) on every gateway start against
-                            # a legacy DB. `_add_column_if_missing` now
-                            # tolerates that race, but we still skip the
-                            # redundant call to avoid the wasted work.
-                            subs = _kb.list_notify_subs(conn)
-                            if not subs:
-                                logger.debug("kanban notifier: board %s has no subscriptions", slug)
-                            for sub in subs:
-                                owner_profile = sub.get("notifier_profile") or None
-                                if owner_profile and owner_profile != notifier_profile:
-                                    _owner_adapters = getattr(self, "_profile_adapters", {}).get(owner_profile)
-                                    if not _owner_adapters:
-                                        logger.debug(
-                                            "kanban notifier: subscription for %s owned by profile %s; current profile %s has no adapter for it, skipping",
-                                            sub.get("task_id"), owner_profile, notifier_profile,
-                                        )
-                                        continue
-                                platform = (sub.get("platform") or "").lower()
-                                if platform not in active_platforms:
-                                    logger.debug(
-                                        "kanban notifier: subscription for %s on %s skipped; adapter not connected",
-                                        sub.get("task_id"), platform or "<missing>",
-                                    )
-                                    continue
-                                old_cursor, cursor, events = _kb.claim_unseen_events_for_sub(
-                                    conn,
-                                    task_id=sub["task_id"],
-                                    platform=sub["platform"],
-                                    chat_id=sub["chat_id"],
-                                    thread_id=sub.get("thread_id") or "",
-                                    kinds=TERMINAL_KINDS,
-                                )
-                                if not events:
-                                    continue
-                                task = _kb.get_task(conn, sub["task_id"])
-                                logger.debug(
-                                    "kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
-                                    len(events), sub["task_id"], slug, old_cursor, cursor,
-                                )
-                                deliveries.append({
-                                    "sub": sub,
-                                    "old_cursor": old_cursor,
-                                    "cursor": cursor,
-                                    "events": events,
-                                    "task": task,
-                                    "board": slug,
-                                })
+                            task = kb.get_task(conn, row["task_id"])
                         finally:
                             conn.close()
-                    return deliveries
-
-                deliveries = await asyncio.to_thread(_collect)
-                for d in deliveries:
-                    sub = d["sub"]
-                    task = d["task"]
-                    board_slug = d.get("board")
-                    platform_str = (sub["platform"] or "").lower()
-                    try:
-                        plat = _Platform(platform_str)
-                    except ValueError:
-                        # Unknown platform string; skip and advance cursor so
-                        # we don't replay forever.
-                        await asyncio.to_thread(
-                            self._kanban_advance, sub, d["cursor"], board_slug,
+                        await self._deliver_kanban_artifacts(
+                            adapter=adapter,
+                            chat_id=row["chat_id"],
+                            metadata=send_metadata,
+                            event_payload=internal.get("event_payload"),
+                            task=task,
                         )
-                        continue
-                    sub_profile = sub.get("notifier_profile") or ""
-                    # Route via the SAME chokepoint the authorization path uses
-                    # (gateway/authz_mixin.py::_authorization_adapter): a stamped
-                    # profile with its own adapter-registry entry must be served
-                    # by THAT profile's same-platform adapter and must NOT silently
-                    # fall back to the default profile's adapter — otherwise a
-                    # secondary profile's task notification is delivered by the
-                    # wrong bot (the cross-profile mis-delivery this whole change
-                    # exists to fix). The helper returns None only when the profile
-                    # (or default) genuinely has no adapter for the platform.
-                    adapter = self._authorization_adapter(plat, sub_profile or None)
-                    if adapter is None:
-                        logger.debug(
-                            "kanban notifier: adapter %s disconnected before delivery for %s; rewinding claim",
-                            platform_str, sub["task_id"],
+                    except Exception:
+                        logger.warning(
+                            "kanban notifier: artifact delivery failed for outbox=%s",
+                            row["id"], exc_info=True,
                         )
-                        await asyncio.to_thread(
-                            self._kanban_rewind,
-                            sub,
-                            d["cursor"],
-                            d.get("old_cursor", 0),
-                            board_slug,
-                        )
-                        continue
-                    title = (task.title if task else sub["task_id"])[:120]
-                    board_tag = f"[{board_slug}] " if board_slug else ""
-                    for ev in d["events"]:
-                        kind = ev.kind
-                        # Identity prefix: attribute terminal pings to the
-                        # worker that did the work. Makes fleets (where one
-                        # chat subscribes to many tasks) legible at a glance.
-                        who = (task.assignee if task and task.assignee else None)
-                        tag = f"@{who} " if who else ""
-                        if kind == "completed":
-                            # Prefer the run's summary (the worker's
-                            # intentional human-facing handoff, carried
-                            # in the event payload), then fall back to
-                            # task.result for legacy rows written before
-                            # runs shipped.
-                            handoff = ""
-                            payload_summary = None
-                            if ev.payload and ev.payload.get("summary"):
-                                payload_summary = str(ev.payload["summary"])
-                            if payload_summary:
-                                lines = payload_summary.strip().splitlines()
-                                h = lines[0][:200] if lines else payload_summary[:200]
-                                handoff = f"\n{h}"
-                            elif task and task.result:
-                                lines = task.result.strip().splitlines()
-                                r = lines[0][:160] if lines else task.result[:160]
-                                handoff = f"\n{r}"
-                            msg = (
-                                f"✔ {board_tag}{tag}Kanban {sub['task_id']} done"
-                                f" — {title}{handoff}"
-                            )
-                        elif kind == "blocked":
-                            reason = ""
-                            if ev.payload and ev.payload.get("reason"):
-                                reason = f": {str(ev.payload['reason'])[:160]}"
-                            msg = f"⏸ {board_tag}{tag}Kanban {sub['task_id']} blocked{reason}"
-                        elif kind == "gave_up":
-                            err = ""
-                            if ev.payload and ev.payload.get("error"):
-                                err = f"\n{str(ev.payload['error'])[:200]}"
-                            msg = (
-                                f"✖ {board_tag}{tag}Kanban {sub['task_id']} gave up "
-                                f"after repeated spawn failures{err}"
-                            )
-                        elif kind == "crashed":
-                            msg = (
-                                f"✖ {board_tag}{tag}Kanban {sub['task_id']} worker crashed "
-                                f"(pid gone); dispatcher will retry"
-                            )
-                        elif kind == "timed_out":
-                            limit = 0
-                            if ev.payload and ev.payload.get("limit_seconds"):
-                                limit = int(ev.payload["limit_seconds"])
-                            msg = (
-                                f"⏱ {board_tag}{tag}Kanban {sub['task_id']} timed out "
-                                f"(max_runtime={limit}s); will retry"
-                            )
-                        elif kind == "status":
-                            new_status = ""
-                            if ev.payload and ev.payload.get("status"):
-                                new_status = str(ev.payload["status"])
-                            msg = f"🔄 {board_tag}{tag}Kanban {sub['task_id']} → {new_status}"
-                        else:
-                            # archived / unblocked are claimed by TERMINAL_KINDS
-                            # (so the cursor advances past them and they can't
-                            # wedge a later completed/blocked event behind an
-                            # unclaimed row) but are intentionally SILENT: an
-                            # archive needs no user ping, and unblocked is an
-                            # internal transition. They are also excluded from
-                            # _WAKE_KINDS below, so they never wake the creator.
-                            continue
-                        metadata: dict[str, Any] = {}
-                        if sub.get("thread_id"):
-                            metadata["thread_id"] = sub["thread_id"]
-                        sub_key = (
-                            sub["task_id"], sub["platform"],
-                            sub["chat_id"], sub.get("thread_id") or "",
-                        )
-                        try:
-                            await adapter.send(
-                                sub["chat_id"], msg, metadata=metadata,
-                            )
-                            logger.debug(
-                                "kanban notifier: delivered %s event for %s to %s/%s on board %s",
-                                kind, sub["task_id"], platform_str, sub["chat_id"], board_slug,
-                            )
-                            # After delivering the text notification, surface
-                            # any artifact paths the worker referenced in
-                            # ``kanban_complete(summary=..., artifacts=[...])``
-                            # (or the legacy ``result`` field) as native
-                            # uploads. ``extract_local_files`` finds bare
-                            # absolute paths in the summary;
-                            # ``send_document`` / ``send_image_file`` uploads
-                            # them. Only fires on the ``completed`` event so
-                            # we never spam attachments on retries.
-                            if kind == "completed":
-                                try:
-                                    await self._deliver_kanban_artifacts(
-                                        adapter=adapter,
-                                        chat_id=sub["chat_id"],
-                                        metadata=metadata,
-                                        event_payload=getattr(ev, "payload", None),
-                                        task=task,
-                                    )
-                                except Exception as art_exc:
-                                    logger.debug(
-                                        "kanban notifier: artifact delivery for %s failed: %s",
-                                        sub["task_id"], art_exc,
-                                    )
-                            # Reset the failure counter on success.
-                            sub_fail_counts.pop(sub_key, None)
-                        except Exception as exc:
-                            fails = sub_fail_counts.get(sub_key, 0) + 1
-                            sub_fail_counts[sub_key] = fails
-                            logger.warning(
-                                "kanban notifier: send failed for %s on %s "
-                                "(attempt %d/%d): %s",
-                                sub["task_id"], platform_str, fails,
-                                MAX_SEND_FAILURES, exc,
-                            )
-                            if fails >= MAX_SEND_FAILURES:
-                                logger.warning(
-                                    "kanban notifier: dropping subscription "
-                                    "%s on %s after %d consecutive send failures",
-                                    sub["task_id"], platform_str, fails,
-                                )
-                                await asyncio.to_thread(self._kanban_unsub, sub, board_slug)
-                                sub_fail_counts.pop(sub_key, None)
-                            else:
-                                await asyncio.to_thread(
-                                    self._kanban_rewind,
-                                    sub,
-                                    d["cursor"],
-                                    d.get("old_cursor", 0),
-                                    board_slug,
-                                )
-                            # Rewind the pre-send claim on transient failure so
-                            # a later tick can retry. After too many failures,
-                            # dropping the subscription is the terminal action.
-                            break
-                    else:
-                        # All events delivered; advance cursor. The cursor
-                        # is the dedup mechanism — it prevents re-delivery
-                        # of the same event on subsequent ticks.
-                        await asyncio.to_thread(
-                            self._kanban_advance, sub, d["cursor"], board_slug,
-                        )
-                        # Unsubscribe only when the task has reached a truly
-                        # final status (done / archived). For blocked /
-                        # gave_up / crashed / timed_out the subscription is
-                        # kept alive so the user gets notified again if the
-                        # dispatcher respawns the task and it cycles into the
-                        # same state. See the longer comment on TERMINAL_KINDS
-                        # above for the failure mode this prevents.
-                        task_terminal = task and task.status in {"done", "archived"}
-                        _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked")
-                        _wake_kinds = {ev.kind for ev in d["events"] if ev.kind in _WAKE_KINDS}
-                        if _wake_kinds:
-                            try:
-                                _session_key = getattr(task, "session_id", None) or ""
-                                if _session_key:
-                                    _title = (task.title if task else sub["task_id"])[:120]
-                                    _assignee = task.assignee if task else ""
-                                    _parts = []
-                                    if "completed" in _wake_kinds: _parts.append(t("gateway.kanban.wake.completed"))
-                                    if "gave_up" in _wake_kinds: _parts.append(t("gateway.kanban.wake.gave_up"))
-                                    if "crashed" in _wake_kinds: _parts.append(t("gateway.kanban.wake.crashed"))
-                                    if "timed_out" in _wake_kinds: _parts.append(t("gateway.kanban.wake.timed_out"))
-                                    if "blocked" in _wake_kinds: _parts.append(t("gateway.kanban.wake.blocked"))
-                                    _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
-                                    _synth = t(
-                                        "gateway.kanban.wake.message",
-                                        task_id=sub["task_id"],
-                                        status=_status,
-                                        title=_title,
-                                        assignee=_assignee,
-                                        board=board_slug,
-                                    )
-                                    from gateway.session import SessionSource
-                                    from gateway.platforms.base import MessageEvent, MessageType
-                                    # KNOWN LIMITATION (tracked follow-up): the
-                                    # subscription row does not persist the
-                                    # creator's chat_type, and it is not carried
-                                    # on the session-context bridge, so we cannot
-                                    # faithfully reconstruct the creator's real
-                                    # session key here. build_session_key() keys
-                                    # DMs (":dm:<chat_id>") on a wholly different
-                                    # shape from group/thread, so any hardcoded
-                                    # value mis-routes some creators. "group" is
-                                    # the least-surprising default for the
-                                    # dashboard/group flows this wake primarily
-                                    # serves; DM-originated creators are handled
-                                    # by the follow-up that stamps + persists
-                                    # chat_type end-to-end. handle_message()
-                                    # get_or_create_session's the target, so a
-                                    # mismatch degrades to "wake lands in a fresh
-                                    # group session" — never an exception.
-                                    _source = SessionSource(
-                                        platform=plat,
-                                        chat_id=sub["chat_id"],
-                                        chat_type="group",
-                                        thread_id=sub.get("thread_id") or None,
-                                        user_id=sub.get("user_id"),
-                                        profile=sub_profile or None,
-                                    )
-                                    _synth_event = MessageEvent(
-                                        text=_synth,
-                                        message_type=MessageType.TEXT,
-                                        source=_source,
-                                        internal=True,
-                                    )
-                                    await adapter.handle_message(_synth_event)
-                                    logger.info(
-                                        "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
-                                        sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
-                                    )
-                            except Exception as _wk_err:
-                                # Best-effort: the notification itself already
-                                # delivered and the cursor has advanced, so a
-                                # broken wake path must not wedge the tick — but
-                                # log at WARNING with a traceback rather than
-                                # DEBUG so a persistently-failing wake is visible
-                                # in normal logs instead of silently no-op'ing.
-                                logger.warning(
-                                    "kanban notifier: wakeup injection failed for %s: %s",
-                                    sub["task_id"], _wk_err, exc_info=True,
-                                )
-                        if task_terminal:
-                            await asyncio.to_thread(
-                                self._kanban_unsub, sub, board_slug,
-                            )
             except Exception as exc:
-                logger.warning("kanban notifier tick failed: %s", exc)
-            # Sleep with cancellation checks.
-            for _ in range(int(max(1, interval))):
-                if not self._running:
-                    return
-                await asyncio.sleep(1)
+                safe_error = redact_sensitive_text(
+                    f"{type(exc).__name__}: {exc}", force=True,
+                )[:500]
+                await asyncio.to_thread(
+                    self._finish_kanban_report,
+                    kb,
+                    board,
+                    row,
+                    error=safe_error,
+                )
+                logger.warning(
+                    "kanban notifier: report outbox=%s attempt=%s failed: %s",
+                    row["id"], row.get("attempts"), safe_error,
+                )
 
+    @staticmethod
+    def _claim_kanban_wake(
+        kb, board: str, routes: set[tuple[str, Optional[str]]],
+    ) -> Optional[dict]:
+        conn = kb.connect(board=board)
+        try:
+            return kb.claim_next_wake(conn, delivery_routes=routes)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _finish_kanban_wake(
+        kb, board: str, row: dict, *, error: Optional[str] = None,
+    ) -> bool:
+        conn = kb.connect(board=board)
+        try:
+            if error is None:
+                return kb.ack_report_wake(
+                    conn, row["id"], row["wake_claim_token"],
+                )
+            return kb.fail_report_wake(
+                conn, row["id"], row["wake_claim_token"], error,
+            )
+        finally:
+            conn.close()
+
+    async def _drain_kanban_wake_outbox(
+        self, kb, Platform, board: str,
+        routes: set[tuple[str, Optional[str]]], batch_size: int,
+    ) -> None:
+        from agent.redact import redact_sensitive_text
+        from gateway.session import SessionSource
+        from gateway.platforms.base import MessageEvent, MessageType
+
+        for _ in range(batch_size):
+            row = await asyncio.to_thread(
+                self._claim_kanban_wake, kb, board, routes,
+            )
+            if row is None:
+                return
+            try:
+                platform = Platform(str(row["platform"]).lower())
+                adapter = self._kanban_delivery_adapter(
+                    platform, row.get("notifier_profile") or None,
+                )
+                if adapter is None:
+                    raise RuntimeError("wake adapter unavailable")
+                wake = row.get("wake_payload") or {}
+                source = SessionSource(
+                    platform=platform,
+                    chat_id=row["chat_id"],
+                    chat_type=row.get("chat_type") or "group",
+                    thread_id=row.get("thread_id") or None,
+                    user_id=row.get("user_id"),
+                    profile=row.get("notifier_profile") or None,
+                )
+                await adapter.handle_message(MessageEvent(
+                    text=str(wake.get("message") or "Kanban result available."),
+                    message_type=MessageType.TEXT,
+                    source=source,
+                    internal=True,
+                ))
+                await asyncio.to_thread(
+                    self._finish_kanban_wake, kb, board, row,
+                )
+            except Exception as exc:
+                safe_error = redact_sensitive_text(
+                    f"{type(exc).__name__}: {exc}", force=True,
+                )[:500]
+                await asyncio.to_thread(
+                    self._finish_kanban_wake,
+                    kb,
+                    board,
+                    row,
+                    error=safe_error,
+                )
+                logger.warning(
+                    "kanban notifier: wake outbox=%s attempt=%s failed: %s",
+                    row["id"], row.get("wake_attempts"), safe_error,
+                )
+
+    # Compatibility helpers retained for extensions that used the original
+    # cursor-based notifier. The durable outbox path advances cursors while
+    # staging and acknowledges terminal subscriptions atomically.
     def _kanban_advance(
         self, sub: dict, cursor: int, board: Optional[str] = None,
     ) -> None:
-        """Sync helper: advance a subscription's cursor. Runs in to_thread.
-
-        ``board`` scopes the DB connection to the board that owns this
-        subscription. Unsub cursors in one board can't touch another's.
-        """
         from hermes_cli import kanban_db as _kb
+
         conn = _kb.connect(board=board)
         try:
             _kb.advance_notify_cursor(
@@ -597,6 +599,7 @@ class GatewayKanbanWatchersMixin:
 
     def _kanban_unsub(self, sub: dict, board: Optional[str] = None) -> None:
         from hermes_cli import kanban_db as _kb
+
         conn = _kb.connect(board=board)
         try:
             _kb.remove_notify_sub(
@@ -616,8 +619,8 @@ class GatewayKanbanWatchersMixin:
         old_cursor: int,
         board: Optional[str] = None,
     ) -> None:
-        """Sync helper: undo a claimed notification cursor after send failure."""
         from hermes_cli import kanban_db as _kb
+
         conn = _kb.connect(board=board)
         try:
             _kb.rewind_notify_cursor(
@@ -662,6 +665,15 @@ class GatewayKanbanWatchersMixin:
         candidates: list[str] = []
         seen: set[str] = set()
 
+        def _extract_paths(text: str) -> list[str]:
+            extracted = adapter.extract_local_files(text)
+            if not isinstance(extracted, (tuple, list)) or not extracted:
+                return []
+            paths = extracted[0]
+            if not isinstance(paths, (tuple, list, set)):
+                return []
+            return [path for path in paths if isinstance(path, str)]
+
         def _add(path: str) -> None:
             if not path:
                 return
@@ -684,15 +696,13 @@ class GatewayKanbanWatchersMixin:
             # 2. Paths embedded in the payload summary.
             summary = event_payload.get("summary")
             if isinstance(summary, str) and summary:
-                paths, _ = adapter.extract_local_files(summary)
-                for p in paths:
+                for p in _extract_paths(summary):
                     _add(p)
 
         # 3. Legacy: paths embedded in task.result.
         if task is not None and getattr(task, "result", None):
             result_text = str(task.result)
-            paths, _ = adapter.extract_local_files(result_text)
-            for p in paths:
+            for p in _extract_paths(result_text):
                 _add(p)
 
         if not candidates:
@@ -940,6 +950,7 @@ class GatewayKanbanWatchersMixin:
         HEALTH_WINDOW = 6
         bad_ticks = 0
         last_warn_at = 0
+        last_health_at = 0
         # Avoid hot-looping corrupt-looking board DBs, but do not suppress
         # same-fingerprint retries forever: transient WAL/open races can
         # surface as "database disk image is malformed" for one tick.
@@ -1112,10 +1123,35 @@ class GatewayKanbanWatchersMixin:
                             pass
             return False
 
+        def _health_snapshots() -> "list[tuple[str, dict]]":
+            """Collect content-free orchestration health for operator logs."""
+            try:
+                boards = _kb.list_boards(include_archived=False)
+            except Exception:
+                boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            snapshots: list[tuple[str, dict]] = []
+            for b in boards:
+                slug = b.get("slug") or _kb.DEFAULT_BOARD
+                if slug in disabled_corrupt_boards:
+                    continue
+                conn = None
+                try:
+                    conn = _kb.connect(board=slug)
+                    snapshots.append((slug, _kb.orchestration_health(conn)))
+                except Exception:
+                    logger.debug(
+                        "kanban dispatcher: health snapshot unavailable on board %s",
+                        slug,
+                    )
+                finally:
+                    if conn is not None:
+                        conn.close()
+            return snapshots
+
         # Auto-decompose: turn fresh triage tasks into ready workgraphs
         # before the dispatcher fans out workers. Gated by
-        # ``kanban.auto_decompose`` (default True). Capped by
-        # ``kanban.auto_decompose_per_tick`` (default 3) so a bulk-load
+        # ``kanban.auto_decompose`` (default False). When explicitly enabled,
+        # ``kanban.auto_decompose_per_tick`` is hard-capped at 1 so a bulk-load
         # of triage tasks doesn't burst-spend the aux LLM in one tick;
         # remainder defers to subsequent ticks.
         #
@@ -1235,21 +1271,64 @@ class GatewayKanbanWatchersMixin:
                 results = await asyncio.to_thread(_tick_once)
                 any_spawned = False
                 for slug, res in (results or []):
-                    if res is not None and getattr(res, "spawned", None):
-                        any_spawned = True
+                    if res is not None:
+                        spawned_n = len(getattr(res, "spawned", []) or [])
+                        crashed_n = len(getattr(res, "crashed", []) or [])
+                        timed_out_n = len(getattr(res, "timed_out", []) or [])
+                        failed_dep_n = len(
+                            getattr(res, "failed_dependencies", []) or []
+                        )
+                        auto_terminal_n = len(
+                            getattr(res, "auto_blocked", []) or []
+                        )
+                        any_spawned = any_spawned or bool(spawned_n)
+                        activity = any((
+                            spawned_n, crashed_n, timed_out_n, failed_dep_n,
+                            auto_terminal_n, getattr(res, "reclaimed", 0),
+                            getattr(res, "promoted", 0),
+                        ))
+                    else:
+                        activity = False
+                    if activity:
                         # Quiet by default — only log when something actually
                         # happened, so an idle gateway stays silent.
                         logger.info(
                             "kanban dispatcher [%s]: spawned=%d reclaimed=%d "
-                            "crashed=%d timed_out=%d promoted=%d auto_blocked=%d",
+                            "crashed=%d timed_out=%d promoted=%d "
+                            "terminalized=%d failed_dependencies=%d",
                             slug,
-                            len(res.spawned),
+                            spawned_n,
                             res.reclaimed,
-                            len(res.crashed) if hasattr(res.crashed, "__len__") else 0,
-                            len(res.timed_out) if hasattr(res.timed_out, "__len__") else 0,
+                            crashed_n,
+                            timed_out_n,
                             res.promoted,
-                            len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
+                            auto_terminal_n,
+                            failed_dep_n,
                         )
+                now = int(time.time())
+                if now - last_health_at >= 300:
+                    for slug, health in await asyncio.to_thread(_health_snapshots):
+                        outbox = health["report_outbox"]
+                        logger.info(
+                            "kanban health [%s]: requests=%d cards=%d "
+                            "cards_per_request_max=%d depth=%d retries=%d "
+                            "open_runs=%d stale_24h=%d reports_pending=%d "
+                            "reports_sending=%d reports_delivered=%d "
+                            "alarms=%s",
+                            slug,
+                            health["requests"],
+                            health["cards"],
+                            health["cards_per_request_max"],
+                            health["max_orchestration_depth"],
+                            health["retry_attempts"],
+                            health["open_runs"],
+                            health["stale_nonterminal_24h"],
+                            outbox["pending"],
+                            outbox["sending"],
+                            outbox["delivered"],
+                            ",".join(health["alarms"]) or "none",
+                        )
+                    last_health_at = now
                 # Health telemetry (aggregate across boards)
                 ready_pending = await asyncio.to_thread(_ready_nonempty)
                 if ready_pending and not any_spawned:

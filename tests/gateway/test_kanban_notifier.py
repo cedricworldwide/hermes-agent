@@ -1,8 +1,10 @@
 import asyncio
 from pathlib import Path
+import time
 
 
 from gateway.config import Platform
+from gateway.platforms.base import SendResult
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
 
@@ -10,9 +12,17 @@ from hermes_cli import kanban_db as kb
 class RecordingAdapter:
     def __init__(self):
         self.sent = []
+        self.woken = []
 
     async def send(self, chat_id, text, metadata=None):
         self.sent.append({"chat_id": chat_id, "text": text, "metadata": metadata or {}})
+
+    async def handle_message(self, event):
+        self.woken.append(event)
+
+    @staticmethod
+    def extract_local_files(text):
+        return [], text
 
 
 class DisconnectedAdapters(dict):
@@ -69,6 +79,21 @@ def _unseen_terminal_events(tid):
         conn.close()
 
 
+def _outbox_rows(tid, chat_id="chat-1"):
+    conn = kb.connect()
+    try:
+        return [
+            dict(row)
+            for row in conn.execute(
+                "SELECT * FROM kanban_report_outbox "
+                "WHERE task_id = ? AND chat_id = ? ORDER BY id",
+                (tid, chat_id),
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+
 def test_kanban_notifier_dedupes_board_slugs_pointing_to_same_db(tmp_path, monkeypatch):
     db_path = tmp_path / "shared-kanban.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
@@ -105,7 +130,7 @@ def test_kanban_notifier_claim_prevents_second_watcher_send(tmp_path, monkeypatc
     assert adapter2.sent == []
 
 
-def test_kanban_notifier_rewinds_claim_if_adapter_disconnects(tmp_path, monkeypatch):
+def test_kanban_notifier_persists_if_adapter_disconnects(tmp_path, monkeypatch):
     db_path = tmp_path / "adapter-disconnect.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
     kb.init_db()
@@ -118,7 +143,11 @@ def test_kanban_notifier_rewinds_claim_if_adapter_disconnects(tmp_path, monkeypa
 
     asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
 
-    assert [ev.kind for ev in _unseen_terminal_events(tid)] == ["completed"]
+    assert _unseen_terminal_events(tid) == []
+    rows = _outbox_rows(tid)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["attempts"] == 0
 
 
 def test_kanban_db_path_is_test_isolated_from_real_home():
@@ -148,8 +177,33 @@ class FailingAdapter:
         raise RuntimeError("simulated send failure")
 
 
-def test_kanban_notifier_rewinds_claim_on_send_exception(tmp_path, monkeypatch):
-    """A raising adapter rewinds the claim so the next tick can retry.
+class FalseResultAdapter:
+    def __init__(self):
+        self.attempts = 0
+
+    async def send(self, chat_id, text, metadata=None):
+        self.attempts += 1
+        return SendResult(success=False, error="simulated false result")
+
+
+def test_kanban_notifier_treats_sendresult_false_as_failure(tmp_path, monkeypatch):
+    db_path = tmp_path / "send-false.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription()
+
+    adapter = FalseResultAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert adapter.attempts == 1
+    rows = _outbox_rows(tid)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["delivered_at"] is None
+
+
+def test_kanban_notifier_keeps_outbox_on_send_exception(tmp_path, monkeypatch):
+    """A raising adapter leaves a durable pending row for the next tick.
 
     This is the second rewind path (distinct from the adapter-disconnect path
     in test_kanban_notifier_rewinds_claim_if_adapter_disconnects). Here the
@@ -166,11 +220,150 @@ def test_kanban_notifier_rewinds_claim_on_send_exception(tmp_path, monkeypatch):
 
     asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
 
-    # Send was attempted (so we exercised the failure path, not just the
-    # disconnect path) and the claim was rewound — the unseen-events query
-    # still returns the event for retry on the next tick.
+    # The event cursor advances only because a durable outbox row exists.
     assert adapter.attempts >= 1, "send should have been attempted at least once"
-    assert [ev.kind for ev in _unseen_terminal_events(tid)] == ["completed"]
+    assert _unseen_terminal_events(tid) == []
+    rows = _outbox_rows(tid)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["attempts"] == 1
+
+
+def test_kanban_notifier_retries_first_send_failure(tmp_path, monkeypatch):
+    """A completed task is eventually reported after its first send fails."""
+    db_path = tmp_path / "send-retry.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription()
+
+    failing = FailingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(failing)))
+    assert failing.attempts == 1
+
+    conn = kb.connect()
+    try:
+        conn.execute(
+            "UPDATE kanban_report_outbox SET next_attempt_at = 0 "
+            "WHERE task_id = ?",
+            (tid,),
+        )
+    finally:
+        conn.close()
+
+    recovered = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(recovered)))
+
+    assert len(recovered.sent) == 1
+    rows = _outbox_rows(tid)
+    assert rows[0]["status"] == "delivered"
+    conn = kb.connect()
+    try:
+        assert kb.list_notify_subs(conn, tid) == []
+    finally:
+        conn.close()
+
+
+def test_kanban_report_lease_recovers_after_process_restart(tmp_path, monkeypatch):
+    """An unacknowledged send lease is reclaimable by a fresh process."""
+    db_path = tmp_path / "report-restart.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription()
+
+    # No connected adapters: collect the terminal event into the durable
+    # outbox without claiming it for delivery.
+    staging_runner = _make_runner(None)
+    staging_runner.adapters = {}
+    asyncio.run(_run_one_notifier_tick(monkeypatch, staging_runner))
+    now = int(time.time())
+    conn = kb.connect()
+    try:
+        first = kb.claim_next_report(
+            conn, platforms={"telegram"}, lease_seconds=2, now=now,
+        )
+        assert first is not None
+        assert first["status"] == "sending"
+    finally:
+        conn.close()
+
+    # Closing the connection simulates process death before acknowledgement.
+    conn = kb.connect()
+    try:
+        recovered = kb.claim_next_report(
+            conn, platforms={"telegram"}, lease_seconds=2, now=now + 3,
+        )
+        assert recovered is not None
+        assert recovered["id"] == first["id"]
+        assert recovered["claim_token"] != first["claim_token"]
+        assert kb.ack_report_delivery(
+            conn, recovered["id"], recovered["claim_token"],
+        )
+        assert kb.list_notify_subs(conn, tid) == []
+    finally:
+        conn.close()
+
+
+def test_historical_report_does_not_trigger_agent_wake_burst(tmp_path, monkeypatch):
+    """Legacy missed reports deliver without creating synthetic agent turns."""
+    db_path = tmp_path / "historical-report.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn, title="legacy completion", assignee="worker",
+            session_id="legacy-session",
+        )
+        kb.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat-1",
+            chat_type="private",
+        )
+        kb.complete_task(conn, tid, summary="done")
+        conn.execute(
+            "UPDATE task_events SET created_at = created_at - 3600 "
+            "WHERE task_id = ? AND kind = 'completed'",
+            (tid,),
+        )
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert len(adapter.sent) == 1
+    assert adapter.woken == []
+    row = _outbox_rows(tid)[0]
+    assert row["status"] == "delivered"
+    assert row["wake_status"] == "not_required"
+
+
+def test_recent_report_wakes_original_chat_type(tmp_path, monkeypatch):
+    db_path = tmp_path / "recent-report.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn, title="Delegate this task to two workers", assignee="worker",
+            session_id="recent-session",
+        )
+        kb.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat-1",
+            chat_type="private",
+        )
+        kb.complete_task(conn, tid, summary="done")
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert len(adapter.sent) == 1
+    assert len(adapter.woken) == 1
+    assert adapter.woken[0].source.chat_type == "private"
+    from agent.orchestration_policy import assess_request
+    assert not assess_request(adapter.woken[0].text).allow_delegation
+    assert _outbox_rows(tid)[0]["wake_status"] == "woken"
 
 
 def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
@@ -289,9 +482,85 @@ def test_notifier_owning_profile_adapter_no_default_fallback(tmp_path, monkeypat
     assert other_adapter.sent == [], (
         f"beta's discord adapter must not receive a telegram sub; got {other_adapter.sent!r}"
     )
-    # The claim is rewound (adapter resolved to None → treated as disconnected),
-    # so the event is still unseen and will deliver once beta's adapter connects.
-    assert [ev.kind for ev in _unseen_terminal_events_for(tid, "chat-beta")] == ["completed"]
+    # The report remains durable and pending until beta's adapter connects.
+    assert _unseen_terminal_events_for(tid, "chat-beta") == []
+    rows = _outbox_rows(tid, "chat-beta")
+    assert len(rows) == 1
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["attempts"] == 0, (
+        "An unavailable owning-profile route must not be leased and retried"
+    )
+
+
+def test_notifier_delivers_on_secondary_profile_only_platform(tmp_path, monkeypatch):
+    """The drain includes platforms connected only by a secondary profile."""
+    db_path = tmp_path / "secondary-only-platform.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="secondary delivery", assignee="worker")
+        kb.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat-beta",
+            notifier_profile="beta",
+        )
+        kb.complete_task(conn, tid, summary="done")
+    finally:
+        conn.close()
+
+    beta_adapter = RecordingAdapter()
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._running = True
+    runner.adapters = {}
+    runner._profile_adapters = {
+        "beta": {Platform.TELEGRAM: beta_adapter},
+    }
+    runner._kanban_sub_fail_counts = {}
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(beta_adapter.sent) == 1
+    assert _outbox_rows(tid, "chat-beta")[0]["status"] == "delivered"
+
+
+def test_notifier_named_active_profile_uses_default_adapter(tmp_path, monkeypatch):
+    """The configured active profile is represented by ``runner.adapters``.
+
+    Durable subscriptions retain its real profile name, so the notifier must
+    normalize that name before consulting the shared authorization resolver;
+    otherwise a healthy active-profile adapter is mistaken for a disconnected
+    secondary profile and retried forever.
+    """
+    db_path = tmp_path / "named-active-profile.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="active delivery", assignee="worker")
+        kb.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat-active",
+            notifier_profile="conductor",
+        )
+        kb.complete_task(conn, tid, summary="done")
+    finally:
+        conn.close()
+
+    active_adapter = RecordingAdapter()
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._running = True
+    runner.adapters = {Platform.TELEGRAM: active_adapter}
+    runner._profile_adapters = {}
+    runner._kanban_notifier_profile = "conductor"
+    runner._kanban_sub_fail_counts = {}
+
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(active_adapter.sent) == 1
+    row = _outbox_rows(tid, "chat-active")[0]
+    assert row["status"] == "delivered"
+    assert row["attempts"] == 1
 
 
 def _unseen_terminal_events_for(tid, chat_id):

@@ -39,6 +39,7 @@ import time
 # amber (warning), orange (error), red (critical). Sorted outputs put
 # critical first so operators see the worst fires at the top.
 SEVERITY_ORDER = ("warning", "error", "critical")
+TERMINAL_STATUSES = {"done", "failed", "timed_out", "cancelled", "archived"}
 
 
 def severity_at_or_above(severity: Optional[str], threshold: Optional[str]) -> bool:
@@ -531,7 +532,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     Accepts the legacy ``spawn_failure_threshold`` config key for
     back-compat.
 
-    Terminal statuses are exempt: a done/archived card has nothing left
+    Terminal statuses are exempt: a terminal card has nothing left
     to retry, so a lingering failure streak is history, not a signal.
     (``complete_task`` resets the counter, but a manual done — e.g. a
     dashboard drag — ends no run and used to leave the flag stuck.)
@@ -542,7 +543,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     "failed Nx", which reads as a current failure. It re-fires if the new
     run fails too (status leaves ``running`` with a recorded outcome).
     """
-    if _task_field(task, "status") in ("done", "archived", "running"):
+    if _task_field(task, "status") in TERMINAL_STATUSES | {"running"}:
         return []
     threshold = _positive_int(cfg.get(
         "failure_threshold",
@@ -674,7 +675,7 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
     so a retried card kept showing "crashed Nx" over an active run. The
     banner re-fires if the new attempt also crashes.
     """
-    if _task_field(task, "status") in ("done", "archived", "running"):
+    if _task_field(task, "status") in TERMINAL_STATUSES | {"running"}:
         return []
     failure_threshold = int(cfg.get(
         "failure_threshold",
@@ -1030,7 +1031,7 @@ DIAGNOSTIC_KINDS = (
 
 DEFAULT_CONFIG = {
     # Match the dispatcher default (kanban.failure_limit) so repeated-failure
-    # diagnostics do not lag behind the default auto-block threshold.
+    # diagnostics do not lag behind the default terminalization threshold.
     "failure_threshold": 2,
     # Legacy alias accepted at read time by _rule_repeated_failures.
     "spawn_failure_threshold": 2,

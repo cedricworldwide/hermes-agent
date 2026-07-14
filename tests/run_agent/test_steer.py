@@ -59,6 +59,15 @@ class TestSteerAcceptance:
         agent.steer("third note")
         assert agent._pending_steer == "first note\nsecond note\nthird note"
 
+    def test_steer_updates_current_request_and_can_revoke_delegation(self):
+        from agent.orchestration_policy import assess_request
+
+        agent = _bare_agent()
+        agent._current_user_request = "Delegate this task to one worker."
+        assert assess_request(agent._current_user_request).allow_delegation
+        agent.steer("Do not delegate; finish it directly.")
+        assert not assess_request(agent._current_user_request).allow_delegation
+
 
 class TestSteerDrain:
     def test_drain_returns_and_clears(self):

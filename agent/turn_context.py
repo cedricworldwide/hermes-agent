@@ -339,6 +339,12 @@ def build_turn_context(
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message
+    # Authorization-sensitive orchestration gates consume only this raw,
+    # current-turn value.  They intentionally never inspect memory, skills,
+    # prior assistant output, or injected nudges.
+    agent._current_user_request = (
+        original_user_message if isinstance(original_user_message, str) else ""
+    )
 
     # Track memory nudge trigger (turn-based, checked here).
     should_review_memory = False

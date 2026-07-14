@@ -159,6 +159,16 @@ def test_run_slash_block_unblock_cycle(kanban_home):
     assert "Unblocked" in kc.run_slash(f"unblock {tid}")
 
 
+def test_run_slash_cancel_is_terminal(kanban_home):
+    out = kc.run_slash("create 'cancel me' --assignee alice")
+    import re
+    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
+    assert "Cancelled" in kc.run_slash(f"cancel {tid} --reason 'operator stop'")
+    show = kc.run_slash(f"show {tid}")
+    assert "cancelled" in show
+    assert "cannot cancel" in kc.run_slash(f"cancel {tid}")
+
+
 def test_run_slash_json_output(kanban_home):
     out = kc.run_slash("create 'jsontask' --assignee alice --json")
     payload = json.loads(out)

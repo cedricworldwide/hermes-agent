@@ -99,7 +99,13 @@ _log = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-VALID_STATUSES = {"triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"}
+TERMINAL_STATUSES = frozenset(
+    {"done", "failed", "timed_out", "cancelled", "archived"}
+)
+VALID_STATUSES = {
+    "triage", "todo", "scheduled", "ready", "running", "blocked", "review",
+    *TERMINAL_STATUSES,
+}
 VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons. Distinguishes the two fundamentally different things a
@@ -908,6 +914,9 @@ class Task:
     # set the env var. Lets clients render a per-session board without
     # relying on tenant + time-window heuristics.
     session_id: Optional[str] = None
+    request_id: Optional[str] = None
+    root_task_id: Optional[str] = None
+    orchestration_depth: int = 0
     # Typed block reason (one of VALID_BLOCK_KINDS) or None for legacy/un-typed
     # blocks. Set by ``block_task``; preserved across unblock so a re-block for
     # the same kind is recognisable as an unblock↔re-block loop.
@@ -990,6 +999,17 @@ class Task:
             ),
             session_id=(
                 row["session_id"] if "session_id" in keys else None
+            ),
+            request_id=(
+                row["request_id"] if "request_id" in keys else None
+            ),
+            root_task_id=(
+                row["root_task_id"] if "root_task_id" in keys else None
+            ),
+            orchestration_depth=(
+                int(row["orchestration_depth"])
+                if "orchestration_depth" in keys and row["orchestration_depth"] is not None
+                else 0
             ),
             block_kind=(
                 row["block_kind"] if "block_kind" in keys and row["block_kind"] else None
@@ -1164,6 +1184,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- set the env var. Indexed so per-session list queries stay cheap on
     -- larger boards.
     session_id           TEXT,
+    -- Stable id for all cards created from one user request. Unlike
+    -- session_id this rotates every turn and is therefore safe for enforcing
+    -- a total card budget across repeated tool calls.
+    request_id           TEXT,
+    -- Explicit ownership metadata, separate from dependency edges.
+    root_task_id         TEXT,
+    orchestration_depth  INTEGER NOT NULL DEFAULT 0,
     -- Typed block reason set by ``block_task`` (one of VALID_BLOCK_KINDS, or
     -- NULL for legacy/un-typed blocks). Drives routing: ``dependency`` never
     -- sits in ``blocked`` (goes to ``todo`` for parent-gating); the others go
@@ -1256,12 +1283,49 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     task_id       TEXT NOT NULL,
     platform      TEXT NOT NULL,
     chat_id       TEXT NOT NULL,
+    chat_type     TEXT NOT NULL DEFAULT 'group',
     thread_id     TEXT NOT NULL DEFAULT '',
     user_id       TEXT,
     notifier_profile TEXT,
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
+);
+
+-- Durable, at-least-once report delivery queue. Event collection advances a
+-- subscription cursor only after the corresponding report is stored here.
+-- A send is acknowledged separately, so process death and adapters returning
+-- success=False cannot silently lose a terminal report.
+CREATE TABLE IF NOT EXISTS kanban_report_outbox (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id         INTEGER NOT NULL,
+    task_id          TEXT NOT NULL,
+    event_kind       TEXT NOT NULL,
+    platform         TEXT NOT NULL,
+    chat_id          TEXT NOT NULL,
+    chat_type        TEXT NOT NULL DEFAULT 'group',
+    thread_id        TEXT NOT NULL DEFAULT '',
+    user_id          TEXT,
+    notifier_profile TEXT,
+    message          TEXT NOT NULL,
+    metadata         TEXT,
+    status           TEXT NOT NULL DEFAULT 'pending',
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at  INTEGER NOT NULL DEFAULT 0,
+    claim_token      TEXT,
+    claimed_at       INTEGER,
+    last_error       TEXT,
+    created_at       INTEGER NOT NULL,
+    delivered_at     INTEGER,
+    wake_payload     TEXT,
+    wake_status      TEXT NOT NULL DEFAULT 'not_required',
+    wake_attempts    INTEGER NOT NULL DEFAULT 0,
+    wake_next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    wake_claim_token TEXT,
+    wake_claimed_at  INTEGER,
+    wake_error       TEXT,
+    woken_at         INTEGER,
+    UNIQUE(event_id, platform, chat_id, thread_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
@@ -1274,6 +1338,9 @@ CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, start
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
+CREATE INDEX IF NOT EXISTS idx_report_outbox_due      ON kanban_report_outbox(status, next_attempt_at, id);
+CREATE INDEX IF NOT EXISTS idx_report_outbox_task     ON kanban_report_outbox(task_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_report_outbox_wake     ON kanban_report_outbox(wake_status, wake_next_attempt_at, id);
 """
 
 
@@ -1971,6 +2038,18 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             conn, "tasks", "session_id", "session_id TEXT"
         )
 
+    if "request_id" not in cols:
+        _add_column_if_missing(conn, "tasks", "request_id", "request_id TEXT")
+    if "root_task_id" not in cols:
+        _add_column_if_missing(conn, "tasks", "root_task_id", "root_task_id TEXT")
+    if "orchestration_depth" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "orchestration_depth",
+            "orchestration_depth INTEGER NOT NULL DEFAULT 0",
+        )
+
     if "block_kind" not in cols:
         # Typed block reason (VALID_BLOCK_KINDS) or NULL for legacy/un-typed
         # blocks. Existing blocked rows get NULL, which is treated as a
@@ -2001,6 +2080,19 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
     )
+    final_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(tasks)")
+    }
+    if {"request_id", "created_at"}.issubset(final_cols):
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_request "
+            "ON tasks(request_id, created_at)"
+        )
+    if {"root_task_id", "orchestration_depth"}.issubset(final_cols):
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_root "
+            "ON tasks(root_task_id, orchestration_depth)"
+        )
 
     # task_events gained a run_id column; back-fill it as NULL for
     # historical events (they predate runs and can't be attributed).
@@ -2026,6 +2118,13 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         if "notifier_profile" not in notify_cols:
             _add_column_if_missing(
                 conn, "kanban_notify_subs", "notifier_profile", "notifier_profile TEXT"
+            )
+        if "chat_type" not in notify_cols:
+            _add_column_if_missing(
+                conn,
+                "kanban_notify_subs",
+                "chat_type",
+                "chat_type TEXT NOT NULL DEFAULT 'group'",
             )
 
     # One-shot backfill: any task that is 'running' before runs existed
@@ -2406,6 +2505,11 @@ def create_task(
     goal_max_turns: Optional[int] = None,
     initial_status: str = "running",
     session_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+    root_task_id: Optional[str] = None,
+    orchestration_depth: int = 0,
+    request_card_limit: Optional[int] = None,
+    max_dependency_depth: Optional[int] = None,
     board: Optional[str] = None,
     project_id: Optional[str] = None,
 ) -> str:
@@ -2448,6 +2552,13 @@ def create_task(
         branch_name = str(branch_name).strip() or None
     if branch_name and workspace_kind != "worktree":
         raise ValueError("branch_name is only valid for worktree workspaces")
+    orchestration_depth = int(orchestration_depth or 0)
+    if orchestration_depth < 0:
+        raise ValueError("orchestration_depth cannot be negative")
+    if request_card_limit is not None and int(request_card_limit) < 1:
+        raise ValueError("request_card_limit must be positive")
+    if max_dependency_depth is not None and int(max_dependency_depth) < 1:
+        raise ValueError("max_dependency_depth must be positive")
 
     # Resolve an optional first-class Project link. A project-linked task is
     # anchored to the project's primary repo as a git worktree, so its branch
@@ -2537,11 +2648,8 @@ def create_task(
             )
         skills_list = cleaned
 
-    # Idempotency check — return the existing task instead of creating a
-    # duplicate. Done BEFORE entering write_txn to keep the fast path fast
-    # and to avoid holding a write lock during the lookup. Race is
-    # acceptable: two concurrent creators with the same key might both
-    # insert, at which point both rows exist but the next lookup stabilises.
+    # Idempotency fast path. A second lookup under the writer lock below is
+    # authoritative and closes the historical concurrent-creator race.
     if idempotency_key:
         row = conn.execute(
             "SELECT id FROM tasks WHERE idempotency_key = ? "
@@ -2579,6 +2687,74 @@ def create_task(
         task_id = _new_task_id()
         try:
             with write_txn(conn):
+                # Repeat idempotency lookup under the writer lock. The old
+                # outside-transaction fast path was racy: concurrent retries
+                # could both miss and insert duplicate cards.
+                if idempotency_key:
+                    existing = conn.execute(
+                        "SELECT id FROM tasks WHERE idempotency_key = ? "
+                        "AND status != 'archived' ORDER BY created_at DESC LIMIT 1",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if existing:
+                        return existing["id"]
+                # Resolve inherited request/root/depth metadata before the
+                # request-card count. Otherwise a caller could omit
+                # request_id, inherit it from a parent later in this
+                # transaction, and bypass the per-request budget.
+                if parents:
+                    missing = _find_missing_parents(conn, parents)
+                    if missing:
+                        raise ValueError(
+                            f"unknown parent task(s): {', '.join(missing)}"
+                        )
+                    parent_rows = conn.execute(
+                        "SELECT orchestration_depth, request_id, root_task_id "
+                        "FROM tasks WHERE id IN ("
+                        + ",".join("?" * len(parents)) + ")",
+                        parents,
+                    ).fetchall()
+                    derived_depth = max(
+                        (
+                            int(r["orchestration_depth"] or 0)
+                            for r in parent_rows
+                        ),
+                        default=-1,
+                    ) + 1
+                    orchestration_depth = max(
+                        orchestration_depth, derived_depth,
+                    )
+                    if (
+                        max_dependency_depth is not None
+                        and orchestration_depth > int(max_dependency_depth)
+                    ):
+                        raise ValueError(
+                            "dependency depth budget exceeded "
+                            f"({orchestration_depth}>"
+                            f"{int(max_dependency_depth)})"
+                        )
+                    inherited_roots = {
+                        r["root_task_id"]
+                        for r in parent_rows if r["root_task_id"]
+                    }
+                    if root_task_id is None and len(inherited_roots) == 1:
+                        root_task_id = next(iter(inherited_roots))
+                    inherited_requests = {
+                        r["request_id"]
+                        for r in parent_rows if r["request_id"]
+                    }
+                    if request_id is None and len(inherited_requests) == 1:
+                        request_id = next(iter(inherited_requests))
+                if request_id and request_card_limit is not None:
+                    used = int(conn.execute(
+                        "SELECT COUNT(*) FROM tasks WHERE request_id = ?",
+                        (request_id,),
+                    ).fetchone()[0])
+                    if used >= int(request_card_limit):
+                        raise ValueError(
+                            f"request card budget exhausted ({used}/"
+                            f"{int(request_card_limit)})"
+                        )
                 # Determine task status from parent status, unless the caller
                 # parks it directly in blocked for human-ops review or in
                 # triage for a specifier.
@@ -2602,7 +2778,10 @@ def create_task(
                             "(" + ",".join("?" * len(parents)) + ")",
                             parents,
                         ).fetchall()
-                        if any(r["status"] != "done" for r in rows):
+                        if any(
+                            r["status"] not in ("done", "archived")
+                            for r in rows
+                        ):
                             task_status = "todo"
                 # Even in triage mode we still need to validate parent ids
                 # so the eventual link rows don't dangle.
@@ -2610,7 +2789,6 @@ def create_task(
                     missing = _find_missing_parents(conn, parents)
                     if missing:
                         raise ValueError(f"unknown parent task(s): {', '.join(missing)}")
-
                 # Project-linked worktree: a fresh worktree dir under the repo
                 # plus a deterministic branch (project slug + task id). Together
                 # these kill the random ``wt/<task-id>`` worker fallback and the
@@ -2636,8 +2814,9 @@ def create_task(
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
-                        skills, max_retries, goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        skills, max_retries, goal_mode, goal_max_turns, session_id,
+                        request_id, root_task_id, orchestration_depth
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -2660,6 +2839,9 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        request_id,
+                        root_task_id or task_id,
+                        orchestration_depth,
                     ),
                 )
                 for pid in parents:
@@ -2679,6 +2861,9 @@ def create_task(
                         "branch_name": branch_name,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
+                        "request_id": request_id,
+                        "root_task_id": root_task_id or task_id,
+                        "orchestration_depth": orchestration_depth,
                     },
                 )
             return task_id
@@ -4162,6 +4347,25 @@ def complete_task(
         conn, task_id, metadata, summary=summary, result=result,
     )
     with write_txn(conn):
+        undone = conn.execute(
+            "SELECT p.id, p.status FROM task_links l "
+            "JOIN tasks p ON p.id = l.parent_id "
+            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') "
+            "LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if undone is not None:
+            _append_event(
+                conn,
+                task_id,
+                "completion_rejected",
+                {
+                    "reason": "dependency_not_terminal",
+                    "dependency_id": undone["id"],
+                    "dependency_status": undone["status"],
+                },
+            )
+            return False
         if expected_run_id is None:
             cur = conn.execute(
                 """
@@ -4175,7 +4379,7 @@ def complete_task(
                        block_kind   = NULL,
                        block_recurrences = 0
                  WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked')
+                   AND status IN ('running', 'ready')
                 """,
                 (result, now, task_id),
             )
@@ -4192,7 +4396,7 @@ def complete_task(
                        block_kind   = NULL,
                        block_recurrences = 0
                  WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked')
+                   AND status = 'running'
                    AND current_run_id = ?
                 """,
                 (result, now, task_id, int(expected_run_id)),
@@ -4217,8 +4421,7 @@ def complete_task(
             summary=summary if summary is not None else result,
             metadata=metadata,
         )
-        # If complete_task was called on a never-claimed task (ready or
-        # blocked → done with no run in flight), synthesize a
+        # If complete_task was called on a never-claimed ready task, synthesize a
         # zero-duration run so the handoff fields are persisted in
         # attempt history instead of silently lost.
         if run_id is None and (summary or metadata or result):
@@ -4584,6 +4787,44 @@ def _is_managed_scratch_path(p: Path) -> bool:
     return is_managed
 
 
+def _find_other_active_scratch_peer(
+    conn: sqlite3.Connection, task_id: str, workspace_path: str
+) -> Optional[str]:
+    """Return the id of another non-terminal task sharing *workspace_path*, if any.
+
+    Paths are canonicalized via :func:`Path.resolve` before comparison so that
+    symlinks and different string representations of the same directory do not
+    defeat the peer-safety check.
+
+    Used by :func:`_cleanup_workspace` and :func:`_try_cleanup_parent_workspaces`
+    to prevent premature ``shutil.rmtree`` when an unrelated task (not linked
+    as a parent or child) still references the same managed scratch directory.
+    """
+    try:
+        canonical = str(Path(workspace_path).resolve())
+    except OSError:
+        return None
+
+    row = conn.execute(
+        "SELECT id, workspace_path FROM tasks "
+        "WHERE workspace_kind = 'scratch' "
+        "  AND workspace_path IS NOT NULL "
+        "  AND id != ? "
+        "  AND status NOT IN "
+        "('done', 'archived', 'failed', 'timed_out', 'cancelled') "
+        "LIMIT 20",
+        (task_id,),
+    ).fetchall()
+
+    for other_id, other_path in row:
+        try:
+            if str(Path(other_path).resolve()) == canonical:
+                return other_id
+        except OSError:
+            continue
+    return None
+
+
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
     """Remove a task's scratch workspace dir and kill its stale tmux session.
 
@@ -4613,7 +4854,8 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         _active_children = conn.execute(
             "SELECT 1 FROM task_links l "
             "JOIN tasks t ON t.id = l.child_id "
-            "WHERE l.parent_id = ? AND t.status NOT IN ('done', 'archived', 'failed', 'cancelled') "
+            "WHERE l.parent_id = ? AND t.status NOT IN "
+            "('done', 'archived', 'failed', 'timed_out', 'cancelled') "
             "LIMIT 1",
             (task_id,),
         ).fetchone()
@@ -4633,6 +4875,20 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             # completion would unconditionally ``shutil.rmtree`` that path
             # and silently delete the user's source data.
             if _is_managed_scratch_path(wp):
+                # Peer-safety check: refuse rmtree while any other non-terminal
+                # task shares this workspace path.  The earlier active-children
+                # check only protects *linked* children; an unrelated task
+                # referencing the same path (e.g. a parallel deployment or a
+                # decomposition sibling) would otherwise have its workspace
+                # deleted mid-flight.
+                peer = _find_other_active_scratch_peer(conn, task_id, path)
+                if peer:
+                    _log.debug(
+                        "Deferring scratch workspace cleanup for task %s: "
+                        "unrelated active peer %s still references %s",
+                        task_id, peer, path,
+                    )
+                    return
                 shutil.rmtree(wp, ignore_errors=True)
                 _log.debug("Removed scratch workspace: %s", wp)
             else:
@@ -4658,7 +4914,7 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
 
     When a parent task's cleanup was deferred because it had active children,
     this function is called after each child completes.  If all children of a
-    parent are now done/archived/failed/cancelled, the parent's scratch
+    parent are now done/archived/failed/timed_out/cancelled, the parent's scratch
     workspace is removed (#33774).
     """
     try:
@@ -4677,7 +4933,8 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             active = conn.execute(
                 "SELECT 1 FROM task_links l "
                 "JOIN tasks t ON t.id = l.child_id "
-                "WHERE l.parent_id = ? AND t.status NOT IN ('done', 'archived', 'failed', 'cancelled') "
+                "WHERE l.parent_id = ? AND t.status NOT IN "
+                "('done', 'archived', 'failed', 'timed_out', 'cancelled') "
                 "LIMIT 1",
                 (parent_id,),
             ).fetchone()
@@ -4687,6 +4944,19 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             import shutil
             wp = Path(row["workspace_path"])
             if wp.is_dir() and _is_managed_scratch_path(wp):
+                # Peer-safety check: refuse rmtree while any other non-terminal
+                # task shares this workspace path.  The earlier active-children
+                # check only protects *linked* children; an unrelated task
+                # referencing the same path would otherwise have its workspace
+                # deleted mid-flight.
+                peer = _find_other_active_scratch_peer(conn, parent_id, row["workspace_path"])
+                if peer:
+                    _log.debug(
+                        "Deferred cleanup: keeping parent %s scratch workspace: "
+                        "unrelated active peer %s still references %s",
+                        parent_id, peer, row["workspace_path"],
+                    )
+                    continue
                 shutil.rmtree(wp, ignore_errors=True)
                 _log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
     except Exception:
@@ -5324,13 +5594,15 @@ def decompose_triage_task(
     children: list[dict],
     author: Optional[str] = None,
     auto_promote: bool = True,
+    request_card_limit: int = 6,
+    max_depth: int = 1,
+    max_dependency_depth: int = 3,
 ) -> Optional[list[str]]:
     """Fan a triage task out into child tasks and promote the root to ``todo``.
 
-    The root task stays alive and becomes the parent of every child —
-    when all children reach ``done``, the root promotes to ``ready`` and
-    its assignee (typically the orchestrator profile) wakes back up to
-    judge completion or spawn more work.
+    The root task stays alive as the aggregate dependant of every child. When
+    all children reach ``done``, the root promotes to ``ready`` and its assignee
+    can judge the bounded result.
 
     ``children`` is a list of dicts, each shaped like::
 
@@ -5353,6 +5625,11 @@ def decompose_triage_task(
     """
     if not children:
         return None
+    if len(children) + 1 > int(request_card_limit):
+        raise ValueError(
+            f"decomposition exceeds request card budget "
+            f"({len(children) + 1}>{int(request_card_limit)})"
+        )
     if root_assignee is not None:
         root_assignee = _canonical_assignee(root_assignee)
 
@@ -5388,10 +5665,14 @@ def decompose_triage_task(
             _in_deg[_i] += 1
     _queue = [_i for _i in range(len(children)) if _in_deg[_i] == 0]
     _seen = 0
+    _local_depth = [0] * len(children)
     while _queue:
         _node = _queue.pop()
         _seen += 1
         for _nb in _adj[_node]:
+            _local_depth[_nb] = max(
+                _local_depth[_nb], _local_depth[_node] + 1,
+            )
             _in_deg[_nb] -= 1
             if _in_deg[_nb] == 0:
                 _queue.append(_nb)
@@ -5409,7 +5690,8 @@ def decompose_triage_task(
     child_ids: list[str] = []
     with write_txn(conn):
         root_row = conn.execute(
-            "SELECT id, status, tenant, workspace_kind, workspace_path "
+            "SELECT id, status, tenant, workspace_kind, workspace_path, "
+            "request_id, root_task_id, orchestration_depth "
             "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
@@ -5418,6 +5700,36 @@ def decompose_triage_task(
         if root_row["status"] != "triage":
             return None
         tenant = root_row["tenant"]
+        root_depth = int(root_row["orchestration_depth"] or 0)
+        if root_depth >= int(max_depth):
+            raise ValueError(
+                f"decomposition depth budget exceeded ({root_depth + 1}>{int(max_depth)})"
+            )
+        deepest_child = root_depth + 1 + max(_local_depth, default=0)
+        if deepest_child > int(max_dependency_depth):
+            raise ValueError(
+                "dependency depth budget exceeded by decomposition "
+                f"({deepest_child}>{int(max_dependency_depth)})"
+            )
+        request_id = root_row["request_id"] or f"decompose:{task_id}"
+        request_root = root_row["root_task_id"] or task_id
+        existing_request_cards = int(conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()[0])
+        # A legacy root did not yet carry request_id, so account for it.
+        if root_row["request_id"] is None:
+            existing_request_cards += 1
+        if existing_request_cards + len(children) > int(request_card_limit):
+            raise ValueError(
+                "request card budget exhausted by decomposition "
+                f"({existing_request_cards + len(children)}/{int(request_card_limit)})"
+            )
+        conn.execute(
+            "UPDATE tasks SET request_id = ?, root_task_id = ?, "
+            "orchestration_depth = ? WHERE id = ?",
+            (request_id, request_root, root_depth, task_id),
+        )
         # Children inherit the root's workspace by default so a fan-out
         # of a code-gen task lands in the parent's project dir/worktree
         # rather than throwaway scratch tmp dirs. A child dict can still
@@ -5449,8 +5761,9 @@ def decompose_triage_task(
             conn.execute(
                 "INSERT INTO tasks "
                 "(id, title, body, assignee, status, workspace_kind, "
-                " workspace_path, tenant, created_at, created_by) "
-                "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?)",
+                " workspace_path, tenant, created_at, created_by, request_id, "
+                " root_task_id, orchestration_depth) "
+                "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     new_id,
                     title,
@@ -5461,6 +5774,9 @@ def decompose_triage_task(
                     tenant,
                     now,
                     (author or "decomposer"),
+                    request_id,
+                    request_root,
+                    root_depth + 1 + _local_depth[idx],
                 ),
             )
             _append_event(
@@ -5565,6 +5881,50 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
     return True
 
 
+def cancel_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+) -> bool:
+    """Move a nonterminal task to ``cancelled`` and close any active run.
+
+    Cancellation is a durable terminal outcome, distinct from archival. The
+    event remains reportable, dependents are failed visibly, and a host-local
+    worker is terminated best-effort after the state transition commits.
+    """
+    now = int(time.time())
+    worker_pid: Optional[int] = None
+    claim_lock: Optional[str] = None
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, worker_pid, claim_lock FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is None or row["status"] in TERMINAL_STATUSES:
+            return False
+        worker_pid = row["worker_pid"]
+        claim_lock = row["claim_lock"]
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'cancelled', completed_at = ?, "
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+            "WHERE id = ? AND status = ?",
+            (now, task_id, row["status"]),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = _end_run(
+            conn, task_id,
+            outcome="cancelled", status="cancelled",
+            summary=(reason or "task cancelled")[:500],
+        )
+        _append_event(
+            conn, task_id, "cancelled",
+            {"reason": (reason or "")[:500]} if reason else None,
+            run_id=run_id,
+        )
+    _terminate_reclaimed_worker(worker_pid, claim_lock)
+    propagate_terminal_dependency_failures(conn)
+    return True
+
+
 def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """Permanently remove an already-archived task and its related rows.
 
@@ -5587,6 +5947,9 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
+        conn.execute(
+            "DELETE FROM kanban_report_outbox WHERE task_id = ?", (task_id,)
+        )
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         return cur.rowcount == 1
 
@@ -5610,6 +5973,9 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
+        conn.execute(
+            "DELETE FROM kanban_report_outbox WHERE task_id = ?", (task_id,)
+        )
     recompute_ready(conn)
     return True
 
@@ -6056,16 +6422,18 @@ class DispatchResult:
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
-    """Task ids auto-blocked by the spawn-failure circuit breaker."""
+    """Compatibility field: ids terminalized by the failure circuit breaker."""
     timed_out: list[str] = field(default_factory=list)
     """Task ids whose workers exceeded ``max_runtime_seconds``."""
+    failed_dependencies: list[str] = field(default_factory=list)
+    """Waiting tasks closed because a prerequisite terminally failed."""
     stale: list[str] = field(default_factory=list)
     """Task ids reclaimed because no progress (heartbeat) was seen
     within ``dispatch_stale_timeout_seconds``."""
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """Tasks skipped by the respawn guard, as ``(task_id, reason)`` pairs.
 
-    Reasons: ``"blocker_auth"`` (quota/auth error — also auto-blocked),
+    Reasons: ``"blocker_auth"`` (quota/auth error — eventually terminalized),
     ``"recent_success"`` (completed run within guard window),
     ``"active_pr"`` (GitHub PR URL in a recent comment)."""
     rate_limited: list[str] = field(default_factory=list)
@@ -6764,9 +7132,9 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     When the reap registry shows the worker exited cleanly (rc=0) but
     the task was still ``running`` in the DB, treat it as a protocol
     violation (worker answered conversationally without calling
-    ``kanban_complete`` / ``kanban_block``) and trip the circuit breaker
-    on the first occurrence — retrying a worker whose CLI keeps
-    returning 0 without a terminal transition just loops forever.
+    ``kanban_complete`` / ``kanban_block``). Give that condition its own
+    bounded retry streak, then terminalize repeat offenders instead of
+    allowing an unbounded respawn loop.
 
     When the reap registry shows the worker exited with the rate-limit
     sentinel (``KANBAN_RATE_LIMIT_EXIT_CODE``), the worker bailed on a
@@ -6925,9 +7293,9 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                         (row["id"], pid, row["claim_lock"],
                          protocol_violation, error_text)
                     )
-    # Outside the main txn: account each crashed task and maybe trip the
-    # breaker (the task transitions ready → blocked with a ``gave_up`` event
-    # on top of the event we already emitted).
+    # Outside the main txn: increment the unified failure counter for each
+    # crashed task. A tripped breaker moves it to an explicit terminal state
+    # and emits ``gave_up`` after the already-durable ``crashed`` event.
     #
     # Protocol-violation crashes (clean exit, no terminal tool call) get a
     # BOUNDED retry, not an immediate trip: empirically ~96% of these tasks
@@ -7008,7 +7376,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             )
             if tripped:
                 auto_blocked.append(tid)
-    # Stash auto-blocked ids on the function for the dispatch loop to pick up.
+    # Preserve the historical side-channel name for API compatibility.
     # Keeps the public return type (``list[str]``) stable for direct callers
     # and tests that destructure the result; ``dispatch_once`` reads this
     # side-channel attribute to populate ``DispatchResult.auto_blocked``.
@@ -7036,24 +7404,24 @@ def _record_task_failure(
 
     Unified replacement for the old spawn-only ``_record_spawn_failure``.
     Every path that ends a task with a non-success outcome funnels
-    through here so the ``consecutive_failures`` counter and the
-    auto-block threshold stay consistent.
+    through here so the ``consecutive_failures`` counter and terminalization
+    threshold stay consistent.
 
-    Returns True when the task was auto-blocked (counter reached
-    ``failure_limit``), False when it was just updated in place.
+    Returns True when the task was terminalized by the circuit breaker
+    (counter reached ``failure_limit``), False when it was re-queued.
 
     Modes:
 
     * ``release_claim=True, end_run=True`` — spawn-failure path.
       Caller has a running task with an open run; this transitions
-      it back to ``ready`` (or ``blocked`` when the breaker trips),
+      it back to ``ready`` (or a terminal failure when the breaker trips),
       releases the claim, and closes the run with ``outcome=<outcome>``.
 
     * ``release_claim=False, end_run=False`` — timeout/crash path.
       Caller has ALREADY flipped the task to ``ready`` and closed the
       run with the appropriate outcome. This just increments the
-      counter; if the breaker trips, the task is re-transitioned
-      ``ready → blocked`` and a ``gave_up`` event is emitted.
+      counter; if the breaker trips, the task is re-transitioned to
+      ``failed`` or ``timed_out`` and a ``gave_up`` event is emitted.
 
     ``event_payload_extra`` merges into the ``gave_up`` event payload
     when the breaker trips, so callers can include outcome-specific
@@ -7076,7 +7444,7 @@ def _record_task_failure(
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
-    blocked = False
+    terminalized = False
     with write_txn(conn):
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries "
@@ -7101,24 +7469,29 @@ def _record_task_failure(
 
         if force_trip or failures >= effective_limit:
             # Trip the breaker.
+            terminal_status = "timed_out" if outcome == "timed_out" else "failed"
             if release_claim:
                 # Spawn path: still running, also clear claim state.
                 conn.execute(
-                    "UPDATE tasks SET status = 'blocked', claim_lock = NULL, "
+                    "UPDATE tasks SET status = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, "
-                    "consecutive_failures = ?, last_failure_error = ? "
+                    "completed_at = ?, consecutive_failures = ?, "
+                    "last_failure_error = ? "
                     "WHERE id = ? AND status IN ('running', 'ready')",
-                    (failures, error[:500], task_id),
+                    (
+                        terminal_status, int(time.time()), failures,
+                        error[:500], task_id,
+                    ),
                 )
             else:
                 # Timeout/crash path: task is already at ``ready``
-                # with claim cleared; just flip to blocked + update
+                # with claim cleared; flip to a terminal state + update
                 # counter fields.
                 conn.execute(
-                    "UPDATE tasks SET status = 'blocked', "
+                    "UPDATE tasks SET status = ?, completed_at = ?, "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status IN ('ready', 'running')",
-                    (failures, error[:500], task_id),
+                    (terminal_status, int(time.time()), failures, error[:500], task_id),
                 )
             run_id = None
             if end_run:
@@ -7132,6 +7505,7 @@ def _record_task_failure(
                         "trigger_outcome": outcome,
                         "effective_limit": effective_limit,
                         "limit_source": limit_source,
+                        "terminal_status": terminal_status,
                     },
                 )
             payload = {
@@ -7140,13 +7514,14 @@ def _record_task_failure(
                 "limit_source": limit_source,
                 "error": error[:500],
                 "trigger_outcome": outcome,
+                "terminal_status": terminal_status,
             }
             if event_payload_extra:
                 payload.update(event_payload_extra)
             _append_event(
                 conn, task_id, "gave_up", payload, run_id=run_id,
             )
-            blocked = True
+            terminalized = True
         else:
             # Below threshold.
             if release_claim:
@@ -7180,7 +7555,58 @@ def _record_task_failure(
                     run_id=run_id,
                 )
             # Timeout/crash path's caller already emitted its own event.
-    return blocked
+    return terminalized
+
+
+def propagate_terminal_dependency_failures(conn: sqlite3.Connection) -> list[str]:
+    """Close waiting dependants when a prerequisite is terminally unsuccessful.
+
+    A failed/timed-out/cancelled prerequisite can never satisfy the existing
+    ready-promotion rule. Leaving its dependants in ``todo`` produces a silent
+    graph forever, so propagate a deterministic failed outcome (including up
+    to the subscribed request root). The operation is idempotent and cascades
+    through dependency chains in one writer transaction.
+    """
+    now = int(time.time())
+    changed: list[str] = []
+    with write_txn(conn):
+        while True:
+            rows = conn.execute(
+                "SELECT DISTINCT c.id AS task_id, p.id AS dependency_id, "
+                "p.status AS dependency_status FROM tasks c "
+                "JOIN task_links l ON l.child_id = c.id "
+                "JOIN tasks p ON p.id = l.parent_id "
+                "WHERE c.status IN ('todo', 'ready') "
+                "AND p.status IN ('failed', 'timed_out', 'cancelled') "
+                "ORDER BY c.created_at, c.id"
+            ).fetchall()
+            if not rows:
+                break
+            progressed = False
+            for row in rows:
+                cur = conn.execute(
+                    "UPDATE tasks SET status = 'failed', completed_at = ?, "
+                    "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+                    "WHERE id = ? AND status IN ('todo', 'ready')",
+                    (now, row["task_id"]),
+                )
+                if cur.rowcount != 1:
+                    continue
+                progressed = True
+                changed.append(row["task_id"])
+                _append_event(
+                    conn,
+                    row["task_id"],
+                    "failed",
+                    {
+                        "reason": "terminal_dependency",
+                        "dependency_id": row["dependency_id"],
+                        "dependency_status": row["dependency_status"],
+                    },
+                )
+            if not progressed:
+                break
+    return changed
 
 
 # Backward-compat alias. Old name is referenced from tests and possibly
@@ -7270,9 +7696,9 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
         pattern. Retrying immediately is unlikely to help (rate limits
         reset on a timer; auth needs human action), so we defer to the
         next tick. The existing ``consecutive_failures`` counter still
-        trips the auto-block circuit breaker after ``failure_limit``
+        trips the terminal failure circuit breaker after ``failure_limit``
         consecutive failures, so a persistent auth error eventually
-        blocks via the normal path — but a transient 429 gets a few
+        closes via the normal path — but a transient 429 gets a few
         ticks of recovery first.
 
     ``"recent_success"``
@@ -7529,7 +7955,7 @@ def _dispatch_once_locked(
          ticks can detect crashes before the TTL expires.
 
     Spawn failures are counted per-task. After ``failure_limit`` consecutive
-    failures the task is auto-blocked with the last error as its reason —
+    failures the task enters ``failed`` with the last error recorded, which
     prevents the dispatcher from thrashing forever on an unfixable task.
 
     ``max_spawn`` is a **live concurrency cap**, not a per-tick spawn budget:
@@ -7554,7 +7980,7 @@ def _dispatch_once_locked(
         conn, stale_timeout_seconds=stale_timeout_seconds,
     )
     result.crashed = detect_crashed_workers(conn)
-    # detect_crashed_workers stashes protocol-violation auto-blocks on
+    # detect_crashed_workers stashes protocol-violation terminalizations on
     # itself so the public list-return stays stable. Pull them into the
     # DispatchResult here so telemetry / tests see the trip.
     _crash_auto_blocked = getattr(
@@ -7571,6 +7997,7 @@ def _dispatch_once_locked(
     if _crash_rate_limited:
         result.rate_limited.extend(_crash_rate_limited)
     result.timed_out = enforce_max_runtime(conn)
+    result.failed_dependencies = propagate_terminal_dependency_failures(conn)
     result.promoted = recompute_ready(conn, failure_limit=failure_limit)
 
     # Count tasks already running so max_spawn enforces concurrency rather
@@ -8670,6 +9097,104 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
 # Stats + SLA helpers
 # ---------------------------------------------------------------------------
 
+def orchestration_health(
+    conn: sqlite3.Connection, *, now: Optional[int] = None,
+    card_limit: int = 6, depth_limit: int = 1,
+) -> dict:
+    """Return content-free request, retry, latency, and delivery telemetry.
+
+    The result is safe for logs and status endpoints: it contains no titles,
+    bodies, comments, destination addresses, user ids, or report messages.
+    """
+    ts = int(time.time()) if now is None else int(now)
+    terminal = tuple(sorted(TERMINAL_STATUSES))
+    marks = ",".join("?" for _ in terminal)
+
+    request_rows = conn.execute(
+        "SELECT request_id, COUNT(*) AS cards, "
+        "MAX(orchestration_depth) AS max_depth "
+        "FROM tasks WHERE request_id IS NOT NULL GROUP BY request_id"
+    ).fetchall()
+    card_counts = [int(row["cards"]) for row in request_rows]
+    max_depth = max(
+        (int(row["max_depth"] or 0) for row in request_rows), default=0,
+    )
+    request_count = len(request_rows)
+    cards_total = sum(card_counts)
+
+    run_rows = conn.execute(
+        "SELECT task_id, COUNT(*) AS attempts FROM task_runs GROUP BY task_id"
+    ).fetchall()
+    retries_by_task = [max(0, int(row["attempts"]) - 1) for row in run_rows]
+    latency = conn.execute(
+        f"SELECT AVG(completed_at - created_at) AS avg_s, "
+        f"MAX(completed_at - created_at) AS max_s FROM tasks "
+        f"WHERE status IN ({marks}) AND completed_at IS NOT NULL "
+        f"AND completed_at >= created_at",
+        terminal,
+    ).fetchone()
+    stale_nonterminal = int(conn.execute(
+        f"SELECT COUNT(*) FROM tasks t "
+        "LEFT JOIN (SELECT task_id, MAX(created_at) AS last_event_at "
+        "           FROM task_events GROUP BY task_id) e ON e.task_id = t.id "
+        f"WHERE t.status NOT IN ({marks}) AND "
+        "MAX(COALESCE(t.last_heartbeat_at, 0), "
+        "    COALESCE(e.last_event_at, 0), "
+        "    COALESCE(t.started_at, 0), t.created_at) < ?",
+        (*terminal, ts - 86400),
+    ).fetchone()[0])
+    terminal_subscriptions = int(conn.execute(
+        f"SELECT COUNT(*) FROM kanban_notify_subs s JOIN tasks t "
+        f"ON t.id = s.task_id WHERE t.status IN ({marks})",
+        terminal,
+    ).fetchone()[0])
+    open_runs = int(conn.execute(
+        "SELECT COUNT(*) FROM task_runs WHERE ended_at IS NULL"
+    ).fetchone()[0])
+
+    outbox = report_outbox_health(conn)
+    over_limit = sum(1 for count in card_counts if count > int(card_limit))
+    alarms: list[str] = []
+    if over_limit:
+        alarms.append("request_card_limit_exceeded")
+    if max_depth > int(depth_limit):
+        alarms.append("orchestration_depth_exceeded")
+    if stale_nonterminal:
+        alarms.append("stale_nonterminal_tasks")
+    if outbox["oldest_pending_age_seconds"] > 300:
+        alarms.append("report_delivery_backlog")
+
+    return {
+        "requests": request_count,
+        "cards": cards_total,
+        "cards_per_request_avg": (
+            round(cards_total / request_count, 2) if request_count else 0.0
+        ),
+        "cards_per_request_max": max(card_counts, default=0),
+        "delegations_per_request_max": max(
+            (max(0, count - 1) for count in card_counts), default=0,
+        ),
+        "requests_over_card_limit": over_limit,
+        "max_orchestration_depth": max_depth,
+        "open_runs": open_runs,
+        "tasks_retried": sum(1 for value in retries_by_task if value),
+        "retry_attempts": sum(retries_by_task),
+        "max_retries_for_task": max(retries_by_task, default=0),
+        "terminal_latency_avg_seconds": (
+            round(float(latency["avg_s"]), 2)
+            if latency and latency["avg_s"] is not None else None
+        ),
+        "terminal_latency_max_seconds": (
+            int(latency["max_s"])
+            if latency and latency["max_s"] is not None else None
+        ),
+        "stale_nonterminal_24h": stale_nonterminal,
+        "terminal_subscriptions": terminal_subscriptions,
+        "report_outbox": outbox,
+        "alarms": alarms,
+    }
+
+
 def board_stats(conn: sqlite3.Connection) -> dict:
     """Per-status + per-assignee counts, plus the oldest ``ready`` age in
     seconds (the clearest staleness signal for a router or HUD).
@@ -8702,6 +9227,7 @@ def board_stats(conn: sqlite3.Connection) -> dict:
         "by_status": by_status,
         "by_assignee": by_assignee,
         "oldest_ready_age_seconds": oldest_ready_age,
+        "orchestration": orchestration_health(conn, now=now),
         "now": now,
     }
 
@@ -8762,6 +9288,7 @@ def add_notify_sub(
     task_id: str,
     platform: str,
     chat_id: str,
+    chat_type: Optional[str] = None,
     thread_id: Optional[str] = None,
     user_id: Optional[str] = None,
     notifier_profile: Optional[str] = None,
@@ -8773,11 +9300,20 @@ def add_notify_sub(
         conn.execute(
             """
             INSERT OR IGNORE INTO kanban_notify_subs
-                (task_id, platform, chat_id, thread_id, user_id, notifier_profile, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (task_id, platform, chat_id, chat_type, thread_id, user_id, notifier_profile, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (task_id, platform, chat_id, thread_id or "", user_id, notifier_profile, now),
+            (
+                task_id, platform, chat_id, chat_type or "group",
+                thread_id or "", user_id, notifier_profile, now,
+            ),
         )
+        if chat_type:
+            conn.execute(
+                "UPDATE kanban_notify_subs SET chat_type = ? "
+                "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
+                (chat_type, task_id, platform, chat_id, thread_id or ""),
+            )
         if notifier_profile:
             # Self-heal legacy rows that predate notifier ownership by
             # backfilling only when the existing value is unset.
@@ -8968,6 +9504,344 @@ def rewind_notify_cursor(
 
 
 # ---------------------------------------------------------------------------
+# Durable terminal-report outbox
+# ---------------------------------------------------------------------------
+
+def stage_reports_for_sub(
+    conn: sqlite3.Connection,
+    *,
+    sub: dict,
+    old_cursor: int,
+    new_cursor: int,
+    reports: Iterable[dict],
+) -> bool:
+    """Store reports and then advance the subscription cursor atomically.
+
+    ``reports`` may be empty when all newly-seen events are intentionally
+    silent (for example ``unblocked``).  The cursor still advances, but a
+    visible report can never advance without a durable outbox row.
+    """
+    now = int(time.time())
+    key = (
+        sub["task_id"], sub["platform"], sub["chat_id"],
+        sub.get("thread_id") or "",
+    )
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT last_event_id FROM kanban_notify_subs "
+            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
+            key,
+        ).fetchone()
+        if row is None:
+            return False
+        current = int(row["last_event_id"] or 0)
+        if current >= int(new_cursor):
+            return True
+        if current != int(old_cursor):
+            return False
+        for report in reports:
+            wake_payload = report.get("wake_payload")
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO kanban_report_outbox (
+                    event_id, task_id, event_kind, platform, chat_id,
+                    chat_type, thread_id, user_id, notifier_profile,
+                    message, metadata, status, next_attempt_at, created_at,
+                    wake_payload, wake_status, wake_next_attempt_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, 0)
+                """,
+                (
+                    int(report["event_id"]), sub["task_id"],
+                    str(report.get("event_kind") or "status"), sub["platform"],
+                    sub["chat_id"], sub.get("chat_type") or "group",
+                    sub.get("thread_id") or "", sub.get("user_id"),
+                    sub.get("notifier_profile"), str(report["message"]),
+                    json.dumps(report.get("metadata") or {}, ensure_ascii=False),
+                    now,
+                    json.dumps(wake_payload, ensure_ascii=False)
+                    if isinstance(wake_payload, dict) else None,
+                    "pending" if isinstance(wake_payload, dict) else "not_required",
+                ),
+            )
+        cur = conn.execute(
+            "UPDATE kanban_notify_subs SET last_event_id = ? "
+            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+            "AND last_event_id = ?",
+            (int(new_cursor), *key, int(old_cursor)),
+        )
+        return cur.rowcount == 1
+
+
+def _decode_outbox_row(row: sqlite3.Row) -> dict:
+    out = dict(row)
+    for key in ("metadata", "wake_payload"):
+        try:
+            out[key] = json.loads(out[key]) if out.get(key) else None
+        except Exception:
+            out[key] = None
+    return out
+
+
+def claim_next_report(
+    conn: sqlite3.Connection,
+    *,
+    platforms: Optional[Iterable[str]] = None,
+    delivery_routes: Optional[Iterable[tuple[str, Optional[str]]]] = None,
+    lease_seconds: int = 300,
+    now: Optional[int] = None,
+) -> Optional[dict]:
+    """Lease one due report for delivery, reclaiming expired leases."""
+    import uuid
+
+    ts = int(time.time()) if now is None else int(now)
+    platform_list = [str(p).lower() for p in (platforms or []) if str(p)]
+    route_list = {
+        (str(platform).lower(), str(profile) if profile else None)
+        for platform, profile in (delivery_routes or [])
+        if str(platform)
+    }
+    if delivery_routes is not None and not route_list:
+        return None
+    if delivery_routes is None and platforms is not None and not platform_list:
+        return None
+    route_sql = ""
+    params: list[Any] = [ts, ts - max(1, int(lease_seconds))]
+    if delivery_routes is not None:
+        clauses: list[str] = []
+        for platform, profile in sorted(route_list, key=lambda item: (item[0], item[1] or "")):
+            if profile is None:
+                clauses.append(
+                    "(platform = ? AND (notifier_profile IS NULL "
+                    "OR notifier_profile = ''))"
+                )
+                params.append(platform)
+            else:
+                clauses.append("(platform = ? AND notifier_profile = ?)")
+                params.extend((platform, profile))
+        route_sql = " AND (" + " OR ".join(clauses) + ")"
+    elif platform_list:
+        route_sql = " AND platform IN (" + ",".join("?" * len(platform_list)) + ")"
+        params.extend(platform_list)
+    token = uuid.uuid4().hex
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT * FROM kanban_report_outbox WHERE "
+            "((status = 'pending' AND next_attempt_at <= ?) "
+            " OR (status = 'sending' AND claimed_at <= ?))"
+            + route_sql
+            + " ORDER BY id LIMIT 1",
+            tuple(params),
+        ).fetchone()
+        if row is None:
+            return None
+        cur = conn.execute(
+            "UPDATE kanban_report_outbox SET status = 'sending', claim_token = ?, "
+            "claimed_at = ?, attempts = attempts + 1 WHERE id = ? "
+            "AND (status = 'pending' OR status = 'sending')",
+            (token, ts, int(row["id"])),
+        )
+        if cur.rowcount != 1:
+            return None
+        claimed = conn.execute(
+            "SELECT * FROM kanban_report_outbox WHERE id = ?",
+            (int(row["id"]),),
+        ).fetchone()
+    return _decode_outbox_row(claimed)
+
+
+def ack_report_delivery(
+    conn: sqlite3.Connection, outbox_id: int, claim_token: str,
+) -> bool:
+    """Acknowledge a send and atomically retire any terminal subscription."""
+    now = int(time.time())
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT task_id, platform, chat_id, thread_id, metadata "
+            "FROM kanban_report_outbox WHERE id = ? AND status = 'sending' "
+            "AND claim_token = ?",
+            (int(outbox_id), claim_token),
+        ).fetchone()
+        if row is None:
+            return False
+        cur = conn.execute(
+            "UPDATE kanban_report_outbox SET status = 'delivered', delivered_at = ?, "
+            "claim_token = NULL, claimed_at = NULL, last_error = NULL "
+            "WHERE id = ? AND status = 'sending' AND claim_token = ?",
+            (now, int(outbox_id), claim_token),
+        )
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            metadata = {}
+        if cur.rowcount == 1 and bool(metadata.get("task_terminal")):
+            conn.execute(
+                "DELETE FROM kanban_notify_subs WHERE task_id = ? "
+                "AND platform = ? AND chat_id = ? AND thread_id = ?",
+                (
+                    row["task_id"], row["platform"], row["chat_id"],
+                    row["thread_id"] or "",
+                ),
+            )
+    return cur.rowcount == 1
+
+
+def fail_report_delivery(
+    conn: sqlite3.Connection,
+    outbox_id: int,
+    claim_token: str,
+    error: str,
+    *,
+    now: Optional[int] = None,
+) -> bool:
+    ts = int(time.time()) if now is None else int(now)
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT attempts FROM kanban_report_outbox WHERE id = ? "
+            "AND status = 'sending' AND claim_token = ?",
+            (int(outbox_id), claim_token),
+        ).fetchone()
+        if row is None:
+            return False
+        delay = min(300, 2 ** min(int(row["attempts"] or 1), 8))
+        cur = conn.execute(
+            "UPDATE kanban_report_outbox SET status = 'pending', "
+            "next_attempt_at = ?, claim_token = NULL, claimed_at = NULL, "
+            "last_error = ? WHERE id = ? AND claim_token = ?",
+            (ts + delay, str(error)[:500], int(outbox_id), claim_token),
+        )
+    return cur.rowcount == 1
+
+
+def claim_next_wake(
+    conn: sqlite3.Connection,
+    *,
+    platforms: Optional[Iterable[str]] = None,
+    delivery_routes: Optional[Iterable[tuple[str, Optional[str]]]] = None,
+    lease_seconds: int = 300,
+    now: Optional[int] = None,
+) -> Optional[dict]:
+    """Lease one post-delivery coordinator wake."""
+    import uuid
+
+    ts = int(time.time()) if now is None else int(now)
+    plist = [str(p).lower() for p in (platforms or []) if str(p)]
+    route_list = {
+        (str(platform).lower(), str(profile) if profile else None)
+        for platform, profile in (delivery_routes or [])
+        if str(platform)
+    }
+    if delivery_routes is not None and not route_list:
+        return None
+    if delivery_routes is None and platforms is not None and not plist:
+        return None
+    route_sql = ""
+    params: list[Any] = [ts, ts - max(1, int(lease_seconds))]
+    if delivery_routes is not None:
+        clauses: list[str] = []
+        for platform, profile in sorted(route_list, key=lambda item: (item[0], item[1] or "")):
+            if profile is None:
+                clauses.append(
+                    "(platform = ? AND (notifier_profile IS NULL "
+                    "OR notifier_profile = ''))"
+                )
+                params.append(platform)
+            else:
+                clauses.append("(platform = ? AND notifier_profile = ?)")
+                params.extend((platform, profile))
+        route_sql = " AND (" + " OR ".join(clauses) + ")"
+    elif plist:
+        route_sql = " AND platform IN (" + ",".join("?" * len(plist)) + ")"
+        params.extend(plist)
+    token = uuid.uuid4().hex
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT * FROM kanban_report_outbox WHERE status = 'delivered' AND "
+            "((wake_status = 'pending' AND wake_next_attempt_at <= ?) OR "
+            " (wake_status = 'waking' AND wake_claimed_at <= ?))"
+            + route_sql
+            + " ORDER BY id LIMIT 1",
+            tuple(params),
+        ).fetchone()
+        if row is None:
+            return None
+        cur = conn.execute(
+            "UPDATE kanban_report_outbox SET wake_status = 'waking', "
+            "wake_claim_token = ?, wake_claimed_at = ?, "
+            "wake_attempts = wake_attempts + 1 WHERE id = ? "
+            "AND wake_status IN ('pending', 'waking')",
+            (token, ts, int(row["id"])),
+        )
+        if cur.rowcount != 1:
+            return None
+        claimed = conn.execute(
+            "SELECT * FROM kanban_report_outbox WHERE id = ?",
+            (int(row["id"]),),
+        ).fetchone()
+    return _decode_outbox_row(claimed)
+
+
+def ack_report_wake(conn: sqlite3.Connection, outbox_id: int, token: str) -> bool:
+    now = int(time.time())
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE kanban_report_outbox SET wake_status = 'woken', woken_at = ?, "
+            "wake_claim_token = NULL, wake_claimed_at = NULL, wake_error = NULL "
+            "WHERE id = ? AND wake_status = 'waking' AND wake_claim_token = ?",
+            (now, int(outbox_id), token),
+        )
+    return cur.rowcount == 1
+
+
+def fail_report_wake(
+    conn: sqlite3.Connection, outbox_id: int, token: str, error: str,
+    *, now: Optional[int] = None,
+) -> bool:
+    ts = int(time.time()) if now is None else int(now)
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT wake_attempts FROM kanban_report_outbox WHERE id = ? "
+            "AND wake_status = 'waking' AND wake_claim_token = ?",
+            (int(outbox_id), token),
+        ).fetchone()
+        if row is None:
+            return False
+        delay = min(300, 2 ** min(int(row["wake_attempts"] or 1), 8))
+        cur = conn.execute(
+            "UPDATE kanban_report_outbox SET wake_status = 'pending', "
+            "wake_next_attempt_at = ?, wake_claim_token = NULL, "
+            "wake_claimed_at = NULL, wake_error = ? WHERE id = ? "
+            "AND wake_claim_token = ?",
+            (ts + delay, str(error)[:500], int(outbox_id), token),
+        )
+    return cur.rowcount == 1
+
+
+def report_outbox_health(conn: sqlite3.Connection) -> dict:
+    """Return value-safe queue telemetry (never message/address content)."""
+    now = int(time.time())
+    counts = {
+        row["status"]: int(row["n"])
+        for row in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM kanban_report_outbox GROUP BY status"
+        )
+    }
+    oldest = conn.execute(
+        "SELECT MIN(created_at) FROM kanban_report_outbox WHERE status != 'delivered'"
+    ).fetchone()[0]
+    wake_pending = int(conn.execute(
+        "SELECT COUNT(*) FROM kanban_report_outbox "
+        "WHERE status = 'delivered' AND wake_status IN ('pending', 'waking')"
+    ).fetchone()[0])
+    return {
+        "pending": counts.get("pending", 0),
+        "sending": counts.get("sending", 0),
+        "delivered": counts.get("delivered", 0),
+        "wake_pending": wake_pending,
+        "oldest_pending_age_seconds": max(0, now - int(oldest)) if oldest else 0,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Retention + garbage collection
 # ---------------------------------------------------------------------------
 
@@ -8975,14 +9849,15 @@ def gc_events(
     conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600,
 ) -> int:
     """Delete task_events rows older than ``older_than_seconds`` for tasks
-    in a terminal state (``done`` or ``archived``). Returns the number of
+    in a terminal state. Returns the number of
     rows deleted. Running / ready / blocked tasks keep their full event
     history."""
     cutoff = int(time.time()) - int(older_than_seconds)
     with write_txn(conn):
         cur = conn.execute(
             "DELETE FROM task_events WHERE created_at < ? AND task_id IN "
-            "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))",
+            "(SELECT id FROM tasks WHERE status IN "
+            "('done', 'failed', 'timed_out', 'cancelled', 'archived'))",
             (cutoff,),
         )
     return int(cur.rowcount or 0)

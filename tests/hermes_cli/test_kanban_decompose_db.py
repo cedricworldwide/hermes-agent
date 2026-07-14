@@ -66,6 +66,26 @@ def test_decompose_creates_children_and_promotes_root(kanban_home):
     # Second child has parents=[0] → stays in todo until c0 completes.
     assert c1.status == "todo"
     assert c1.assignee == "engineer"
+    assert c0.orchestration_depth == 1
+    assert c1.orchestration_depth == 2
+
+
+def test_decompose_rejects_dependency_chain_over_depth_limit(kanban_home):
+    with kb.connect() as conn:
+        tid = _create_triage(conn)
+        with pytest.raises(ValueError, match="dependency depth"):
+            kb.decompose_triage_task(
+                conn,
+                tid,
+                root_assignee="orch",
+                children=[
+                    {"title": "A"},
+                    {"title": "B", "parents": [0]},
+                    {"title": "C", "parents": [1]},
+                    {"title": "D", "parents": [2]},
+                ],
+                max_dependency_depth=3,
+            )
 
 
 def test_decompose_returns_none_when_task_missing(kanban_home):

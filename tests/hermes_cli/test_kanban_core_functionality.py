@@ -93,8 +93,8 @@ def test_no_idempotency_key_never_collides(kanban_home):
 # Spawn-failure circuit breaker
 # ---------------------------------------------------------------------------
 
-def test_spawn_failure_auto_blocks_after_limit(kanban_home, all_assignees_spawnable):
-    """N consecutive spawn failures on the same task → auto_blocked."""
+def test_spawn_failure_terminalizes_after_limit(kanban_home, all_assignees_spawnable):
+    """N consecutive spawn failures on the same task → terminal failure."""
     def _bad_spawn(task, ws):
         raise RuntimeError("no PATH")
 
@@ -113,7 +113,8 @@ def test_spawn_failure_auto_blocks_after_limit(kanban_home, all_assignees_spawna
         res2 = kb.dispatch_once(conn, spawn_fn=_bad_spawn)
         assert tid in res2.auto_blocked
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked"
+        assert task.status == "failed"
+        assert task.completed_at is not None
         assert task.consecutive_failures >= 2
         assert task.last_failure_error and "no PATH" in task.last_failure_error
     finally:
@@ -232,7 +233,7 @@ def test_per_task_max_retries_overrides_dispatcher_limit(kanban_home, all_assign
         )
         assert tripped is True, "should auto-block on first failure"
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked"
+        assert task.status == "failed"
         assert task.consecutive_failures == 1
 
         # gave_up event should record where the threshold came from
@@ -281,7 +282,7 @@ def test_per_task_max_retries_allows_more_than_default(kanban_home, all_assignee
         )
         assert tripped is True
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked"
+        assert task.status == "failed"
         assert task.consecutive_failures == 5
     finally:
         conn.close()
@@ -321,7 +322,7 @@ def test_max_retries_none_falls_through_to_dispatcher_limit(kanban_home, all_ass
         )
         assert tripped is True
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked"
+        assert task.status == "failed"
 
         events = kb.list_events(conn, tid)
         gave_up = [e for e in events if e.kind == "gave_up"]
@@ -357,7 +358,7 @@ def test_workspace_resolution_failure_also_counts(kanban_home, all_assignees_spa
         res = kb.dispatch_once(conn, failure_limit=3)
         assert tid in res.auto_blocked
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked"
+        assert task.status == "failed"
     finally:
         conn.close()
 
@@ -494,6 +495,57 @@ def test_board_stats(kanban_home):
         assert stats["by_assignee"]["x"]["done"] == 1
         assert stats["by_assignee"]["y"]["ready"] == 1
         assert stats["oldest_ready_age_seconds"] is not None
+    finally:
+        conn.close()
+
+
+def test_orchestration_health_is_bounded_and_content_free(kanban_home):
+    conn = kb.connect()
+    try:
+        request_id = "request-health"
+        for i in range(3):
+            kb.create_task(
+                conn,
+                title=f"private-title-{i}",
+                body=f"private-body-{i}",
+                assignee="worker",
+                request_id=request_id,
+                root_task_id="root-health",
+                orchestration_depth=min(i, 1),
+            )
+        health = kb.orchestration_health(conn)
+        encoded = json.dumps(health)
+        assert health["requests"] == 1
+        assert health["cards"] == 3
+        assert health["cards_per_request_max"] == 3
+        assert health["delegations_per_request_max"] == 2
+        assert health["max_orchestration_depth"] == 1
+        assert health["report_outbox"]["pending"] == 0
+        assert "private-title" not in encoded
+        assert "private-body" not in encoded
+    finally:
+        conn.close()
+
+
+def test_orchestration_health_uses_recent_activity_for_staleness(kanban_home):
+    conn = kb.connect()
+    try:
+        now = int(time.time())
+        tid = kb.create_task(conn, title="old but alive", assignee="worker")
+        conn.execute(
+            "UPDATE tasks SET created_at = ?, last_heartbeat_at = ? WHERE id = ?",
+            (now - 172800, now - 30, tid),
+        )
+        conn.execute(
+            "UPDATE task_events SET created_at = ? WHERE task_id = ?",
+            (now - 172800, tid),
+        )
+        assert kb.orchestration_health(conn, now=now)["stale_nonterminal_24h"] == 0
+
+        conn.execute(
+            "UPDATE tasks SET last_heartbeat_at = NULL WHERE id = ?", (tid,),
+        )
+        assert kb.orchestration_health(conn, now=now)["stale_nonterminal_24h"] == 1
     finally:
         conn.close()
 
@@ -1027,7 +1079,7 @@ def test_repeated_timeouts_auto_block_at_default_limit(kanban_home):
                 task = kb.get_task(conn, tid)
                 assert task.consecutive_failures == expected_failures
             task = kb.get_task(conn, tid)
-            assert task.status == "blocked"
+            assert task.status == "timed_out"
             events = kb.list_events(conn, tid)
             assert [e.kind for e in events].count("timed_out") == 2
             gave_up = [e for e in events if e.kind == "gave_up"]
@@ -1976,6 +2028,25 @@ def test_archive_of_ready_task_does_not_create_spurious_run(kanban_home):
         assert kb.archive_task(conn, tid) is True
         runs = kb.list_runs(conn, tid)
         assert runs == []  # No run was ever opened; archive didn't fabricate one.
+    finally:
+        conn.close()
+
+
+def test_cancel_is_terminal_and_propagates_dependency_failure(kanban_home):
+    conn = kb.connect()
+    try:
+        parent = kb.create_task(conn, title="parent", assignee="worker")
+        child = kb.create_task(
+            conn, title="child", assignee="worker", parents=[parent],
+        )
+        kb.claim_task(conn, parent)
+        assert kb.cancel_task(conn, parent, reason="operator stop") is True
+        assert kb.get_task(conn, parent).status == "cancelled"
+        assert kb.get_task(conn, parent).completed_at is not None
+        assert kb.get_task(conn, child).status == "failed"
+        kinds = [event.kind for event in kb.list_events(conn, parent)]
+        assert "cancelled" in kinds
+        assert kb.cancel_task(conn, parent) is False
     finally:
         conn.close()
 
@@ -3759,13 +3830,9 @@ def test_gateway_dispatcher_disables_corrupt_board_without_traceback(
     assert sum("not a valid SQLite database" in msg for msg in messages) == 1
     assert not any("tick failed on board" in msg for msg in messages)
     assert not any(record.exc_info for record in caplog.records)
-    # First tick connect (dispatch) + two probes per `_has_ready_work` call
-    # (ready then review, both via _kb.connect). The second dispatch tick
-    # skips the dispatch connect because the corrupt board fingerprint is
-    # disabled, but the ready/review probes still each connect. PR f55d94a1e
-    # added the review-column probe alongside the existing ready-column
-    # probe, bumping this from 3 → 5.
-    assert calls["connect"] == 5
+    # The corrupt-board quarantine also suppresses the periodic health probe,
+    # so only the bounded dispatch/readiness attempts reach connect().
+    assert calls["connect"] == 3
 
 
 def test_gateway_dispatcher_retries_corrupt_board_after_quarantine(
@@ -4369,9 +4436,9 @@ def test_repeated_timeouts_trip_the_circuit_breaker(kanban_home, monkeypatch):
 
         final = kb.get_task(conn, tid)
         # After 3 consecutive timeouts with failure_limit=3, task should
-        # be auto-blocked, not looping forever as ``ready``.
-        assert final.status == "blocked", \
-            f"expected blocked after 3 timeouts, got {final.status}"
+        # be terminal, not looping forever as ``ready``.
+        assert final.status == "timed_out", \
+            f"expected timed_out after 3 timeouts, got {final.status}"
         assert final.consecutive_failures >= 3
         # ``gave_up`` event emitted (plus 3 ``timed_out`` events).
         kinds = [
@@ -4512,8 +4579,8 @@ def test_detect_crashed_workers_protocol_violation_streak_trips_at_limit(kanban_
         _drive_protocol_violation(conn, tid, 990900)
 
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked", (
-            f"violation streak at the bound must block, got {task.status}"
+        assert task.status == "failed", (
+            f"violation streak at the bound must fail, got {task.status}"
         )
         events = kb.list_events(conn, tid)
         kinds = [e.kind for e in events]

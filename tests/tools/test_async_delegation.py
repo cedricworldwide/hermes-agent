@@ -436,6 +436,8 @@ def test_delegate_task_background_routes_async_and_does_not_block(monkeypatch):
     parent._interrupt_requested = False
     parent._active_children = []
     parent._active_children_lock = None
+    parent._current_user_request = "Delegate this task to one worker agent."
+    parent._current_turn_id = f"test-turn-{id(parent)}"
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
     fake_child._subagent_id = "s1"
@@ -506,6 +508,8 @@ def test_delegate_task_background_uses_live_tui_agent_session_id(monkeypatch):
     parent._interrupt_requested = False
     parent._active_children = []
     parent._active_children_lock = None
+    parent._current_user_request = "Delegate this task to one worker agent."
+    parent._current_turn_id = f"test-turn-{id(parent)}"
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
 
@@ -564,6 +568,8 @@ def test_delegate_task_background_batch_runs_as_one_unit(monkeypatch):
     parent._interrupt_requested = False
     parent._active_children = []
     parent._active_children_lock = None
+    parent._current_user_request = "Use two worker agents in parallel."
+    parent._current_turn_id = f"test-turn-{id(parent)}"
 
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
@@ -590,7 +596,7 @@ def test_delegate_task_background_batch_runs_as_one_unit(monkeypatch):
     monkeypatch.setattr(dt, "_run_single_child", _blocking_child)
     monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
     out = dt.delegate_task(
-        tasks=[{"goal": "a"}, {"goal": "b"}, {"goal": "c"}],
+        tasks=[{"goal": "a"}, {"goal": "b"}],
         background=True,
         parent_agent=parent,
     )
@@ -598,10 +604,10 @@ def test_delegate_task_background_batch_runs_as_one_unit(monkeypatch):
     parsed = json.loads(out)
     assert parsed["status"] == "dispatched"
     assert parsed["mode"] == "background"
-    assert parsed["count"] == 3
+    assert parsed["count"] == 2
     assert parsed["delegation_id"].startswith("deleg_")
-    assert parsed["goals"] == ["a", "b", "c"]
-    # ONE background unit for the whole fan-out (not three), and the call
+    assert parsed["goals"] == ["a", "b"]
+    # ONE background unit for the whole fan-out (not two), and the call
     # returned while all children are still blocked → chat not blocked.
     assert process_registry.completion_queue.empty()
     assert ad.active_count() == 1
@@ -612,14 +618,14 @@ def test_delegate_task_background_batch_runs_as_one_unit(monkeypatch):
     assert evt is not None
     assert evt["type"] == "async_delegation"
     assert evt.get("is_batch") is True
-    assert len(evt["results"]) == 3
+    assert len(evt["results"]) == 2
     summaries = sorted(r["summary"] for r in evt["results"])
-    assert summaries == ["done: a", "done: b", "done: c"]
-    # The consolidated notification names all three tasks in one block.
+    assert summaries == ["done: a", "done: b"]
+    # The consolidated notification names both tasks in one block.
     text = format_process_notification(evt)
     assert text is not None
-    assert "TASK 1/3" in text and "TASK 2/3" in text and "TASK 3/3" in text
-    assert "done: a" in text and "done: b" in text and "done: c" in text
+    assert "TASK 1/2" in text and "TASK 2/2" in text
+    assert "done: a" in text and "done: b" in text
     # No more events — it's a single combined completion, not N of them.
     assert _drain_one() is None
 
@@ -718,6 +724,8 @@ def test_delegate_task_background_detaches_child_from_parent(monkeypatch):
     parent.session_id = "sess"
     parent._active_children = []
     parent._active_children_lock = threading.Lock()
+    parent._current_user_request = "Delegate this task to one worker agent."
+    parent._current_turn_id = f"test-turn-{id(parent)}"
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
     fake_child._subagent_id = "s1"
@@ -871,5 +879,3 @@ def test_gateway_cli_origin_event_left_unrouted():
     evt = _make_async_evt(session_key="")
     runner._enrich_async_delegation_routing(evt)
     assert "platform" not in evt
-
-

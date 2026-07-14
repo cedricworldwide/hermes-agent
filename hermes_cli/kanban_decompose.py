@@ -82,7 +82,7 @@ Rules:
     PARALLEL. Tasks with parents wait until every parent completes.
   - Prefer parallelism. If two tasks can be done independently, give
     them no parents so the dispatcher fans them out at once.
-  - Use 2-6 tasks for normal work. Don't create 20 tiny tasks. Don't
+  - Use no more than 5 child tasks. Don't create tiny task factories. Don't
     cram everything into 1 task.
   - Pick assignees from the roster by matching the task to the profile's
     DESCRIPTION (not just the name). When nothing matches well, use null
@@ -384,6 +384,14 @@ def decompose_task(
         return DecomposeOutcome(
             task_id, False, "decomposer returned fanout=true with empty tasks list",
         )
+    max_cards = min(6, max(1, int(kanban_cfg.get("max_cards_per_request", 6) or 6)))
+    max_children = max(1, max_cards - 1)
+    if len(raw_tasks) > max_children:
+        return DecomposeOutcome(
+            task_id,
+            False,
+            f"decomposer exceeded child budget ({len(raw_tasks)}>{max_children})",
+        )
 
     # Rewrite invalid assignees to the default fallback. Never leave a
     # task with assignee=None — the user explicitly does not want that.
@@ -419,14 +427,32 @@ def decompose_task(
             )
         parents = entry.get("parents") or []
         if not isinstance(parents, list):
-            parents = []
-        # Clean parent indices: drop non-int and out-of-range.
-        clean_parents = [p for p in parents if isinstance(p, int) and 0 <= p < len(raw_tasks) and p != idx]
+            return DecomposeOutcome(
+                task_id, False, f"tasks[{idx}].parents must be a list",
+            )
+        invalid_marker = object()
+        invalid_parent = next(
+            (
+                parent
+                for parent in parents
+                if not isinstance(parent, int)
+                or parent < 0
+                or parent >= len(raw_tasks)
+                or parent == idx
+            ),
+            invalid_marker,
+        )
+        if invalid_parent is not invalid_marker:
+            return DecomposeOutcome(
+                task_id,
+                False,
+                f"tasks[{idx}].parents contains invalid index {invalid_parent!r}",
+            )
         children.append({
             "title": title.strip()[:200],
             "body": body.strip(),
             "assignee": chosen,
-            "parents": clean_parents,
+            "parents": parents,
         })
 
     try:
@@ -438,6 +464,15 @@ def decompose_task(
                 children=children,
                 author=audit_author,
                 auto_promote=auto_promote,
+                request_card_limit=max_cards,
+                max_depth=min(
+                    1,
+                    max(1, int(kanban_cfg.get("max_decomposition_depth", 1) or 1)),
+                ),
+                max_dependency_depth=min(
+                    3,
+                    max(1, int(kanban_cfg.get("max_dependency_depth", 3) or 3)),
+                ),
             )
     except ValueError as exc:
         return DecomposeOutcome(task_id, False, f"DB rejected graph: {exc}")
