@@ -303,8 +303,8 @@ def test_kanban_report_lease_recovers_after_process_restart(tmp_path, monkeypatc
         conn.close()
 
 
-def test_historical_report_does_not_trigger_agent_wake_burst(tmp_path, monkeypatch):
-    """Legacy missed reports deliver without creating synthetic agent turns."""
+def test_historical_report_is_suppressed_at_delivery_cutover(tmp_path, monkeypatch):
+    """Legacy missed reports advance the cursor without messaging the user."""
     db_path = tmp_path / "historical-report.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
     kb.init_db()
@@ -319,10 +319,11 @@ def test_historical_report_does_not_trigger_agent_wake_burst(tmp_path, monkeypat
             chat_type="private",
         )
         kb.complete_task(conn, tid, summary="done")
+        cutover = kb.report_delivery_cutover(conn)
         conn.execute(
-            "UPDATE task_events SET created_at = created_at - 3600 "
+            "UPDATE task_events SET created_at = ? "
             "WHERE task_id = ? AND kind = 'completed'",
-            (tid,),
+            (cutover - 3600, tid),
         )
     finally:
         conn.close()
@@ -330,11 +331,69 @@ def test_historical_report_does_not_trigger_agent_wake_burst(tmp_path, monkeypat
     adapter = RecordingAdapter()
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
 
-    assert len(adapter.sent) == 1
+    assert adapter.sent == []
     assert adapter.woken == []
-    row = _outbox_rows(tid)[0]
-    assert row["status"] == "delivered"
-    assert row["wake_status"] == "not_required"
+    assert _outbox_rows(tid) == []
+    conn = kb.connect()
+    try:
+        cursor = conn.execute(
+            "SELECT last_event_id FROM kanban_notify_subs WHERE task_id = ?",
+            (tid,),
+        ).fetchone()[0]
+        event_id = conn.execute(
+            "SELECT id FROM task_events WHERE task_id = ? AND kind = 'completed'",
+            (tid,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert cursor == event_id
+
+
+def test_staged_pre_cutover_report_is_preserved_as_suppressed(tmp_path, monkeypatch):
+    db_path = tmp_path / "staged-historical-report.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="legacy completion", assignee="worker")
+        kb.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat-1",
+        )
+        kb.complete_task(conn, tid, summary="done")
+        event = conn.execute(
+            "SELECT id FROM task_events WHERE task_id = ? AND kind = 'completed'",
+            (tid,),
+        ).fetchone()
+        sub = kb.list_notify_subs(conn)[0]
+        assert kb.stage_reports_for_sub(
+            conn,
+            sub=sub,
+            old_cursor=0,
+            new_cursor=event["id"],
+            reports=[{
+                "event_id": event["id"],
+                "event_kind": "completed",
+                "message": "legacy report",
+                "metadata": {},
+                "wake_payload": None,
+            }],
+        )
+        cutover = kb.report_delivery_cutover(conn)
+        conn.execute(
+            "UPDATE task_events SET created_at = ? WHERE id = ?",
+            (cutover - 3600, event["id"]),
+        )
+        assert kb.suppress_pre_cutover_reports(conn) == 1
+        row = conn.execute(
+            "SELECT status, wake_status FROM kanban_report_outbox"
+        ).fetchone()
+        health = kb.report_outbox_health(conn)
+    finally:
+        conn.close()
+    assert tuple(row) == ("suppressed", "not_required")
+    assert health["pending"] == 0
+    assert health["suppressed"] == 1
+    assert health["oldest_pending_age_seconds"] == 0
 
 
 def test_recent_report_wakes_original_chat_type(tmp_path, monkeypatch):

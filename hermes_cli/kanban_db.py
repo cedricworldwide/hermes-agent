@@ -1296,6 +1296,14 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
 -- subscription cursor only after the corresponding report is stored here.
 -- A send is acknowledged separately, so process death and adapters returning
 -- success=False cannot silently lose a terminal report.
+CREATE TABLE IF NOT EXISTS kanban_report_state (
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    cutover_at       INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO kanban_report_state (id, cutover_at)
+VALUES (1, CAST(strftime('%s', 'now') AS INTEGER));
+
 CREATE TABLE IF NOT EXISTS kanban_report_outbox (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id         INTEGER NOT NULL,
@@ -9507,6 +9515,57 @@ def rewind_notify_cursor(
 # Durable terminal-report outbox
 # ---------------------------------------------------------------------------
 
+REPORT_CUTOVER_GRACE_SECONDS = 60
+
+
+def report_delivery_cutover(conn: sqlite3.Connection) -> int:
+    """Return the persistent timestamp after which reports may be staged.
+
+    The singleton is created with the outbox schema and remains stable across
+    restarts. This prevents the first durable-notifier deployment from
+    replaying every event behind a legacy subscription cursor while preserving
+    at-least-once delivery for reports created after cutover.
+    """
+    row = conn.execute(
+        "SELECT cutover_at FROM kanban_report_state WHERE id = 1"
+    ).fetchone()
+    if row is not None:
+        return int(row["cutover_at"])
+    now = int(time.time())
+    with write_txn(conn):
+        conn.execute(
+            "INSERT OR IGNORE INTO kanban_report_state (id, cutover_at) "
+            "VALUES (1, ?)",
+            (now,),
+        )
+        row = conn.execute(
+            "SELECT cutover_at FROM kanban_report_state WHERE id = 1"
+        ).fetchone()
+    return int(row["cutover_at"])
+
+
+def suppress_pre_cutover_reports(
+    conn: sqlite3.Connection,
+    *,
+    grace_seconds: int = REPORT_CUTOVER_GRACE_SECONDS,
+) -> int:
+    """Quarantine staged legacy reports without deleting their audit rows."""
+    threshold = report_delivery_cutover(conn) - max(0, int(grace_seconds))
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE kanban_report_outbox SET status = 'suppressed', "
+            "claim_token = NULL, claimed_at = NULL, "
+            "last_error = 'suppressed at durable-report cutover', "
+            "wake_status = 'not_required', wake_claim_token = NULL, "
+            "wake_claimed_at = NULL, wake_error = NULL "
+            "WHERE status IN ('pending', 'sending') AND EXISTS ("
+            "SELECT 1 FROM task_events e "
+            "WHERE e.id = kanban_report_outbox.event_id "
+            "AND e.created_at < ?)",
+            (threshold,),
+        )
+    return int(cur.rowcount)
+
 def stage_reports_for_sub(
     conn: sqlite3.Connection,
     *,
@@ -9826,7 +9885,8 @@ def report_outbox_health(conn: sqlite3.Connection) -> dict:
         )
     }
     oldest = conn.execute(
-        "SELECT MIN(created_at) FROM kanban_report_outbox WHERE status != 'delivered'"
+        "SELECT MIN(created_at) FROM kanban_report_outbox "
+        "WHERE status NOT IN ('delivered', 'suppressed')"
     ).fetchone()[0]
     wake_pending = int(conn.execute(
         "SELECT COUNT(*) FROM kanban_report_outbox "
@@ -9836,6 +9896,7 @@ def report_outbox_health(conn: sqlite3.Connection) -> dict:
         "pending": counts.get("pending", 0),
         "sending": counts.get("sending", 0),
         "delivered": counts.get("delivered", 0),
+        "suppressed": counts.get("suppressed", 0),
         "wake_pending": wake_pending,
         "oldest_pending_age_seconds": max(0, now - int(oldest)) if oldest else 0,
     }

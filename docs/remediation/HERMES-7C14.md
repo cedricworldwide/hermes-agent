@@ -117,9 +117,13 @@ been preserved, and must be excluded from any file-level rollback restore.
 ## Validation evidence
 
 - Python compilation and Ruff checks pass for every changed production module.
-- The consolidated focused orchestration/Kanban/reporting/dashboard run passed
-  1,170 tests. A post-activation exact-profile routing follow-up passed all 21
-  notifier/watcher regression tests, plus Ruff and compilation checks.
+- After transplanting the remediation onto current `origin/main`, the
+  consolidated focused orchestration/Kanban/reporting/dashboard run passed
+  1,178 tests, plus Ruff and compilation checks.
+- The durable-report cutover is persisted per board. Legacy events behind old
+  subscription cursors advance silently, and any already-staged pre-cutover
+  rows remain preserved as `suppressed` audit records rather than being sent as
+  a historical notification burst.
 - A migration rehearsal used a consistent temporary SQLite backup of the live
   board. `PRAGMA quick_check` returned `ok`; all new task fields, subscription
   chat type, outbox table, and health metrics were present; the production board

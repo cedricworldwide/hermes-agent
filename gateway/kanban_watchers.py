@@ -143,11 +143,10 @@ class GatewayKanbanWatchersMixin:
         if not kcfg.get("dispatch_in_gateway", True):
             return
         batch_size = min(100, max(1, int(kcfg.get("report_batch_size", 25) or 25)))
-        # A fresh deployment may discover many legacy events behind old
-        # subscription cursors. Deliver their concise reports, but do not turn
-        # that historical backlog into a burst of synthetic agent turns. The
-        # grace window still covers events emitted immediately before restart.
-        wake_cutoff = int(time.time()) - 60
+        cutover_grace = min(3600, max(
+            0, int(kcfg.get("report_cutover_grace_seconds", 60) or 0),
+        ))
+        wake_cutoff = int(time.time()) - cutover_grace
         notifier_profile = getattr(self, "_kanban_notifier_profile", None)
         if not notifier_profile:
             notifier_profile = self._active_profile_name()
@@ -211,6 +210,7 @@ class GatewayKanbanWatchersMixin:
                                 "cursor": cursor,
                                 "events": events,
                                 "task": _kb.get_task(conn, sub["task_id"]),
+                                "report_cutover_at": _kb.report_delivery_cutover(conn),
                             })
                 finally:
                     conn.close()
@@ -219,6 +219,10 @@ class GatewayKanbanWatchersMixin:
         def _format_event(d: dict, ev: Any) -> Optional[dict]:
             sub = d["sub"]
             task = d["task"]
+            if int(ev.created_at or 0) < (
+                int(d["report_cutover_at"]) - cutover_grace
+            ):
+                return None
             kind = ev.kind
             title = (task.title if task else sub["task_id"])[:120]
             board_tag = f"[{d['board']}] " if d.get("board") else ""
@@ -347,6 +351,12 @@ class GatewayKanbanWatchersMixin:
                         name = getattr(platform, "value", str(platform)).lower()
                         delivery_routes.add((name, str(profile)))
                 for slug in _boards():
+                    await asyncio.to_thread(
+                        self._suppress_pre_cutover_reports,
+                        _kb,
+                        slug,
+                        cutover_grace,
+                    )
                     await self._drain_kanban_report_outbox(
                         _kb, _Platform, slug, delivery_routes, batch_size,
                     )
@@ -376,6 +386,18 @@ class GatewayKanbanWatchersMixin:
                 step = min(1.0, max(1.0, interval) - slept)
                 await asyncio.sleep(step)
                 slept += step
+
+    @staticmethod
+    def _suppress_pre_cutover_reports(
+        kb, board: str, grace_seconds: int,
+    ) -> int:
+        conn = kb.connect(board=board)
+        try:
+            return kb.suppress_pre_cutover_reports(
+                conn, grace_seconds=grace_seconds,
+            )
+        finally:
+            conn.close()
 
     @staticmethod
     def _kanban_outbox_health(kb, board: str) -> dict:
