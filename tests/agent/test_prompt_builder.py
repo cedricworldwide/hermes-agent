@@ -756,6 +756,22 @@ class TestBuildContextFilesPrompt:
         )
         assert "Never give up" in result
 
+    def test_profile_home_agents_md_is_not_project_context(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / "profile"
+        project = tmp_path / "project"
+        hermes_home.mkdir()
+        project.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        (hermes_home / "AGENTS.md").write_text("standing conductor authority")
+        (hermes_home / "SOUL.md").write_text("Conductor identity from SOUL")
+        (project / "AGENTS.md").write_text("Actual project instructions")
+
+        result = build_context_files_prompt(cwd=str(project))
+
+        assert "Conductor identity from SOUL" in result
+        assert "Actual project instructions" in result
+        assert "standing conductor authority" not in result
+
     def test_loads_cursorrules(self, tmp_path):
         (tmp_path / ".cursorrules").write_text("Always use type hints.")
         result = build_context_files_prompt(cwd=str(tmp_path))
@@ -1699,5 +1715,4 @@ class TestParallelToolCallGuidance:
 # =========================================================================
 # Budget warning history stripping
 # =========================================================================
-
 

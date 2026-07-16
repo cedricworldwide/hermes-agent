@@ -1232,15 +1232,26 @@ def init_agent(
     elif not agent.quiet_mode:
         print("🛠️  No tools loaded (all tools filtered out or unavailable)")
 
-    # Kanban worker/orchestrator lifecycle guidance is session-static:
-    # the dispatcher decides at spawn time whether this process is a kanban
-    # worker (kanban_show tool is present iff HERMES_KANBAN_TASK is set).
+    # Kanban worker lifecycle guidance is session-static.  A task id alone is
+    # not sufficient evidence that this is a dispatcher child: long-lived
+    # gateway/orchestrator processes may inherit a stale or manually exported
+    # value.  The dispatcher contract supplies all three values together.
     # Resolving the ~835-token block once here avoids re-running the
     # membership test + reference on every system-prompt rebuild
     # (init + each context compression).
     from agent.prompt_builder import KANBAN_GUIDANCE
+    _worker_context = all(
+        (os.environ.get(name) or "").strip()
+        for name in (
+            "HERMES_KANBAN_TASK",
+            "HERMES_KANBAN_BOARD",
+            "HERMES_KANBAN_WORKSPACE",
+        )
+    )
     agent._kanban_worker_guidance = (
-        KANBAN_GUIDANCE if "kanban_show" in agent.valid_tool_names else ""
+        KANBAN_GUIDANCE
+        if _worker_context and "kanban_show" in agent.valid_tool_names
+        else ""
     )
 
     # Check tool requirements

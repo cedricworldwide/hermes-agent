@@ -1431,10 +1431,42 @@ def test_worker_lifecycle_through_tools(worker_env):
 # System-prompt guidance injection
 # ---------------------------------------------------------------------------
 
-def test_kanban_guidance_not_in_normal_prompt(monkeypatch, tmp_path):
-    """A normal chat session (no HERMES_KANBAN_TASK) must NOT have
-    KANBAN_GUIDANCE in its system prompt."""
+def test_kanban_guidance_not_in_conductor_gateway_prompt(monkeypatch, tmp_path):
+    """An ordinary Conductor Discord session uses SOUL without worker protocol."""
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "SOUL.md").write_text("Conductor standing identity and authority")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    from pathlib import Path as _P
+    monkeypatch.setattr(_P, "home", lambda: tmp_path)
+
+    from tools.registry import invalidate_check_fn_cache
+    from model_tools import _clear_tool_defs_cache
+    invalidate_check_fn_cache()
+    _clear_tool_defs_cache()
+
+    from run_agent import AIAgent
+    a = AIAgent(
+        api_key="test",
+        base_url="https://openrouter.ai/api/v1",
+        quiet_mode=True,
+        platform="discord",
+        skip_context_files=True,
+        load_soul_identity=True,
+        skip_memory=True,
+    )
+    prompt = a._build_system_prompt()
+    assert "Conductor standing identity and authority" in prompt
+    assert "You are a Kanban worker" not in prompt
+    assert "kanban_show()" not in prompt
+
+
+def test_kanban_guidance_not_in_prompt_with_incomplete_worker_env(monkeypatch, tmp_path):
+    """A task id alone does not turn an ordinary gateway process into a worker."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fake")
+    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_WORKSPACE", raising=False)
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -1455,14 +1487,16 @@ def test_kanban_guidance_not_in_normal_prompt(monkeypatch, tmp_path):
         skip_memory=True,
     )
     prompt = a._build_system_prompt()
-    assert "You are a Kanban worker" not in prompt
-    assert "kanban_show()" not in prompt
+    assert "Kanban worker contract" not in prompt
 
 
 def test_kanban_guidance_in_worker_prompt(monkeypatch, tmp_path):
-    """A worker session (HERMES_KANBAN_TASK set) MUST have the full
-    lifecycle guidance in its system prompt."""
+    """A fully scoped dispatcher worker receives the lifecycle contract."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fake")
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -1492,6 +1526,13 @@ def test_kanban_guidance_in_worker_prompt(monkeypatch, tmp_path):
     assert "kanban_create" in prompt
     # Anti-shell guidance
     assert "Do not shell out" in prompt or "tools — they work" in prompt
+
+    # Worker classification is snapshotted at construction so compression-time
+    # prompt rebuilds remain byte-stable even if process env later changes.
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    monkeypatch.delenv("HERMES_KANBAN_BOARD")
+    monkeypatch.delenv("HERMES_KANBAN_WORKSPACE")
+    assert a._build_system_prompt() == prompt
 
 
 def test_kanban_guidance_prompt_size_bounded(monkeypatch, tmp_path):
