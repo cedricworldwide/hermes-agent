@@ -4634,10 +4634,10 @@ def test_protocol_violation_budget_not_consumed_by_other_failures(kanban_home):
                 "below-budget violations must not tick the unified counter"
             )
 
-        # Third consecutive violation: streak hits the bound — blocked.
+        # Third consecutive violation: streak hits the bound — terminal.
         _drive_protocol_violation(conn, tid, 991003)
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked"
+        assert task.status == "failed"
         gave_up = [e for e in kb.list_events(conn, tid) if e.kind == "gave_up"]
         assert len(gave_up) == 1
         assert (gave_up[0].payload or {}).get("protocol_violations") == \
@@ -4651,7 +4651,7 @@ def test_protocol_violation_streak_resets_on_other_failure_kind(kanban_home):
 
     The budget counts CONSECUTIVE clean-exit violations: two violations, a
     real crash, then two more violations is a streak of 2 — not 4 — so the
-    fourth violation must still retry; only a third consecutive one blocks.
+    fourth violation must still retry; only a third consecutive one fails.
     """
     conn = kb.connect()
     try:
@@ -4673,9 +4673,9 @@ def test_protocol_violation_streak_resets_on_other_failure_kind(kanban_home):
         _drive_protocol_violation(conn, tid, 993004)
         assert kb.get_task(conn, tid).status == "ready"
 
-        # Third consecutive violation since the crash: blocked.
+        # Third consecutive violation since the crash: terminal failure.
         _drive_protocol_violation(conn, tid, 993005)
-        assert kb.get_task(conn, tid).status == "blocked"
+        assert kb.get_task(conn, tid).status == "failed"
     finally:
         conn.close()
 
@@ -4684,9 +4684,9 @@ def test_protocol_violation_respects_max_retries_precedence(kanban_home):
     """Per-task ``max_retries`` overrides the violation bound, both ways.
 
     Same top precedence it has for every other failure kind in
-    ``_record_task_failure``: ``max_retries=1`` blocks on the FIRST violation
+    ``_record_task_failure``: ``max_retries=1`` fails on the FIRST violation
     (zero retries — the pre-fix behavior, now opt-in per task);
-    ``max_retries=5`` keeps retrying past the default bound of 3 and blocks
+    ``max_retries=5`` keeps retrying past the default bound of 3 and fails
     on the 5th consecutive violation.
     """
     conn = kb.connect()
@@ -4696,8 +4696,8 @@ def test_protocol_violation_respects_max_retries_precedence(kanban_home):
         )
         _drive_protocol_violation(conn, strict, 992000)
         task = kb.get_task(conn, strict)
-        assert task.status == "blocked", (
-            f"max_retries=1 must block on the first violation, got {task.status}"
+        assert task.status == "failed", (
+            f"max_retries=1 must fail on the first violation, got {task.status}"
         )
         gave_up = [e for e in kb.list_events(conn, strict) if e.kind == "gave_up"]
         assert len(gave_up) == 1
@@ -4714,7 +4714,7 @@ def test_protocol_violation_respects_max_retries_precedence(kanban_home):
                 f"violation {i + 1}/5 should retry under max_retries=5"
             )
         _drive_protocol_violation(conn, lenient, 992104)
-        assert kb.get_task(conn, lenient).status == "blocked"
+        assert kb.get_task(conn, lenient).status == "failed"
     finally:
         conn.close()
 
