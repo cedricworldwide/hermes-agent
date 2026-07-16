@@ -64,6 +64,66 @@ def test_update_check_allowed_in_autonomous_worker_context(monkeypatch):
     cmd_update(SimpleNamespace(check=True, branch=None))
 
 
+def test_shallow_update_ancestry_is_noop_for_full_clone(monkeypatch, tmp_path):
+    """Full clones never incur a deepening fetch."""
+    from hermes_cli import main as hm
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="false\n", stderr="")
+
+    monkeypatch.setattr(hm.subprocess, "run", fake_run)
+
+    assert hm._ensure_shallow_update_ancestry(["git"], tmp_path, "main") is True
+    assert calls == [["git", "rev-parse", "--is-shallow-repository"]]
+
+
+def test_shallow_update_ancestry_deepens_until_merge_base(monkeypatch, tmp_path):
+    """A depth-one tip is connected before the ff-only update is attempted."""
+    from hermes_cli import main as hm
+
+    calls = []
+    merge_base_attempts = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal merge_base_attempts
+        calls.append(cmd)
+        if cmd[-2:] == ["rev-parse", "--is-shallow-repository"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if "merge-base" in cmd:
+            merge_base_attempts += 1
+            return subprocess.CompletedProcess(
+                cmd, 0 if merge_base_attempts == 2 else 1, stdout="base\n", stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(hm.subprocess, "run", fake_run)
+
+    assert hm._ensure_shallow_update_ancestry(["git"], tmp_path, "main") is True
+    assert ["git", "fetch", "--deepen", "32", "origin", "main"] in calls
+    assert merge_base_attempts == 2
+
+
+def test_shallow_update_ancestry_fails_closed_when_deepen_fails(
+    monkeypatch, tmp_path
+):
+    """Network/deepening failure cannot fall through as reset authorization."""
+    from hermes_cli import main as hm
+
+    def fake_run(cmd, **kwargs):
+        if cmd[-2:] == ["rev-parse", "--is-shallow-repository"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if "merge-base" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="network error")
+
+    monkeypatch.setattr(hm.subprocess, "run", fake_run)
+
+    assert hm._ensure_shallow_update_ancestry(["git"], tmp_path, "main") is False
+
+
 # ---------------------------------------------------------------------------
 # Managed-uv compatibility for tests that patch shutil.which
 # ---------------------------------------------------------------------------

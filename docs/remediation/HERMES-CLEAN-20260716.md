@@ -114,6 +114,11 @@ when the source has genuinely diverged. Destructive recovery requires the
 explicit `--reset-diverged` flag, whose name and help text state the data-loss
 tradeoff.
 
+Because installer checkouts are shallow and update checks retain a depth-one
+tip, the apply path now deepens history in bounded increments until Git can
+establish a merge base. Normal shallow installations can still fast-forward;
+customized divergence remains distinguishable and protected.
+
 Kanban workers and cron jobs are rejected inside the update command itself;
 `hermes update --check` remains available to those read-only contexts. Live
 approval deny lists now block `hermes update ... --reset-diverged` rather than

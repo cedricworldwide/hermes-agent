@@ -8683,6 +8683,62 @@ def _resolve_update_branch(args) -> str:
     return (getattr(args, "branch", None) or "main").strip() or "main"
 
 
+def _ensure_shallow_update_ancestry(
+    git_cmd: list[str], repo_root: Path, branch: str
+) -> bool:
+    """Deepen a shallow clone just enough to establish update ancestry.
+
+    ``hermes update --check`` deliberately fetches a depth-one tip so update
+    checks stay cheap. Git cannot fast-forward from an older shallow tip when
+    the connecting parents are absent, however; it reports divergence even
+    for an ordinary managed checkout. Before applying an update, deepen in
+    bounded increments until ``merge-base`` can classify the relationship.
+
+    Returns False if ancestry remains unknown. The caller still uses the
+    fail-closed ff-only path, so failure here can delay an update but can never
+    authorize a destructive reset.
+    """
+    shallow_result = subprocess.run(
+        git_cmd + ["rev-parse", "--is-shallow-repository"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    if shallow_result.returncode != 0 or shallow_result.stdout.strip() != "true":
+        return True
+
+    target = f"origin/{branch}"
+
+    def _has_merge_base() -> bool:
+        return (
+            subprocess.run(
+                git_cmd + ["merge-base", "HEAD", target],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+            ).returncode
+            == 0
+        )
+
+    if _has_merge_base():
+        return True
+
+    for deepen_by in (32, 128, 512, 2048):
+        print(f"→ Deepening shallow history by up to {deepen_by} commits...")
+        deepen_result = subprocess.run(
+            git_cmd + ["fetch", "--deepen", str(deepen_by), "origin", branch],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if deepen_result.returncode != 0:
+            return False
+        if _has_merge_base():
+            return True
+
+    return False
+
+
 def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
     """Implement ``hermes update --check``: fetch and report without installing.
 
@@ -10020,6 +10076,12 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     sys.exit(1)
         else:
             auto_stash_ref = _stash_local_changes_if_needed(git_cmd, PROJECT_ROOT)
+
+        if not _ensure_shallow_update_ancestry(git_cmd, PROJECT_ROOT, branch):
+            print(
+                "  ⚠ Could not establish a merge base for the shallow checkout; "
+                "the update will remain fail-closed if fast-forwarding is impossible."
+            )
 
         prompt_for_restore = (
             auto_stash_ref is not None
