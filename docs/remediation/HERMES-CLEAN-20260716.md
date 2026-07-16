@@ -77,8 +77,10 @@ Every profile now explicitly declares its own limits:
 - Failure limit is two; child and card runtime is bounded at 7,200 seconds;
   default goal work is bounded at 30 turns.
 - Skill/memory creation nudges are off and memory writes require approval.
-- Automated `git reset`, `git pull`, and `hermes update` commands are denied in
-  the default and all profile configurations, even when approvals are off.
+- Automated `git reset` and `git pull` commands are denied in the default and
+  all profile configurations, even when approvals are off. Ordinary
+  `hermes update` is owner-runnable; only its explicit destructive divergence
+  override is denied through agent tools.
 - Default, Conductor, DevAgent, DevReview, and SysOps instructions prohibit
   changing the shared live checkout from historical/Kanban authority. Code
   work must use a dedicated task worktree, and activation requires a current
@@ -101,6 +103,28 @@ Every profile now explicitly declares its own limits:
 - Post-restart gateway logs contain no Hermes errors, warnings, or tracebacks.
   The separate pre-existing host SSH password-authentication posture warning
   remains outside this remediation.
+
+## Owner-safe updates
+
+The live checkout is customized, so an upstream fast-forward is not always
+possible. The historical updater responded to any failed `git pull --ff-only`
+with `git reset --hard origin/<branch>`, which could silently erase committed
+remediations. The updater now preserves local history and exits by default
+when the source has genuinely diverged. Destructive recovery requires the
+explicit `--reset-diverged` flag, whose name and help text state the data-loss
+tradeoff.
+
+Kanban workers and cron jobs are rejected inside the update command itself;
+`hermes update --check` remains available to those read-only contexts. Live
+approval deny lists now block `hermes update ... --reset-diverged` rather than
+all update invocations. Direct owner updates can therefore be requested or run
+without reopening the old autonomous reset path.
+
+During validation, deepening the shallow Git metadata exposed the real source
+relationship: five protected local commits ahead and three upstream commits
+behind, with merge base `0c1adb487`. A normal update is now safe to invoke but
+will preserve that divergence and stop; integrating those upstream commits
+still requires a reviewed worktree and controlled deployment.
 
 The source branch is `remediation/hermes-clean-baseline-20260716`, fast-forwarded
 with local `main`. Nothing was pushed.

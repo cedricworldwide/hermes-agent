@@ -9661,6 +9661,7 @@ def cmd_update(args):
         is_unsupported_install_method,
         managed_error,
     )
+    from utils import env_var_enabled
 
     # Deprecation notice for pip/Homebrew installs — printed before the
     # managed-mode early-return below so Homebrew users (who are blocked from
@@ -9694,6 +9695,15 @@ def cmd_update(args):
             branch_explicit=bool(getattr(args, "branch", None)),
         )
         return
+
+    # Updating the shared installation is an owner/deployment operation, not
+    # worker work. Dispatcher and cron processes inherit these markers into
+    # terminal-tool subprocesses, so enforce the boundary in the updater
+    # itself instead of relying only on prompts or profile instructions.
+    if os.environ.get("HERMES_KANBAN_TASK") or env_var_enabled("HERMES_CRON_SESSION"):
+        print("✗ Refusing to update Hermes from an autonomous worker context.")
+        print("  Run `hermes update` directly as the installation owner.")
+        sys.exit(2)
 
     gateway_mode = getattr(args, "gateway", False)
 
@@ -10123,11 +10133,26 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 text=True,
             )
             if pull_result.returncode != 0:
-                # ff-only failed — local and remote have diverged (e.g. upstream
-                # force-pushed or rebase).  Since local changes are already
-                # stashed, reset to match the remote exactly.
+                # A failed fast-forward can mean local-only commits. Those are
+                # committed history, so the autostash cannot protect them. The
+                # historical unconditional reset silently deleted local
+                # remediations on customized installs. Fail closed by default;
+                # retain the old managed-clone recovery only behind an explicit,
+                # accurately named destructive option.
+                if not getattr(args, "reset_diverged", False):
+                    print("  ✗ Fast-forward not possible; local history was preserved.")
+                    if pull_result.stderr.strip():
+                        print(f"    {pull_result.stderr.strip().splitlines()[0]}")
+                    print(
+                        "  This checkout has diverged from "
+                        f"origin/{branch}. Integrate the upstream changes in a "
+                        "review worktree, or rerun with --reset-diverged only "
+                        "if discarding every local-only commit is intentional."
+                    )
+                    sys.exit(2)
+
                 print(
-                    "  ⚠ Fast-forward not possible (history diverged), resetting to match remote..."
+                    "  ⚠ --reset-diverged requested; resetting to match remote..."
                 )
                 reset_result = subprocess.run(
                     git_cmd + ["reset", "--hard", f"origin/{branch}"],

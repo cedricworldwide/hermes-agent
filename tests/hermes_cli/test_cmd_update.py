@@ -40,6 +40,30 @@ def mock_args():
     return SimpleNamespace()
 
 
+@pytest.mark.parametrize("marker", ["HERMES_KANBAN_TASK", "HERMES_CRON_SESSION"])
+def test_update_apply_refuses_autonomous_worker_context(monkeypatch, marker, capsys):
+    """Autonomous jobs cannot mutate the shared installation checkout."""
+    from hermes_cli import main as hm
+
+    monkeypatch.setenv(marker, "t_test" if marker == "HERMES_KANBAN_TASK" else "1")
+    monkeypatch.setattr(hm, "_install_hangup_protection", lambda **kwargs: None)
+
+    with pytest.raises(SystemExit, match="2"):
+        cmd_update(SimpleNamespace())
+
+    assert "autonomous worker context" in capsys.readouterr().out
+
+
+def test_update_check_allowed_in_autonomous_worker_context(monkeypatch):
+    """The read-only update check remains usable for reporting/monitoring."""
+    from hermes_cli import main as hm
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test")
+    monkeypatch.setattr(hm, "_cmd_update_check", lambda **kwargs: None)
+
+    cmd_update(SimpleNamespace(check=True, branch=None))
+
+
 # ---------------------------------------------------------------------------
 # Managed-uv compatibility for tests that patch shutil.which
 # ---------------------------------------------------------------------------

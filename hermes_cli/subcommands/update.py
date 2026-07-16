@@ -73,4 +73,14 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         default=False,
         help="Windows: mutate the venv even while other processes are running from its interpreter (desktop backend, gateway, terminals). Those processes keep native .pyd files locked, so the dependency sync will likely fail partway and strand the install half-updated. Use only if you know the detected holders are false positives.",
     )
+    update_parser.add_argument(
+        "--reset-diverged",
+        action="store_true",
+        default=False,
+        help=(
+            "Destructive recovery for a diverged source checkout: discard "
+            "local-only commits and reset to origin/BRANCH. By default Hermes "
+            "refuses divergence instead of deleting local history."
+        ),
+    )
     update_parser.set_defaults(func=cmd_update)

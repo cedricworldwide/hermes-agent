@@ -2,8 +2,9 @@
 
 When ``~/.hermes/hermes-agent`` has local-only commits (or diverged history),
 ``git pull --ff-only`` fails with exit 128 and bootstrap aborts at the
-repository stage. ``hermes update`` already resets to ``origin/$BRANCH`` in
-that case; both installer scripts must do the same.
+repository stage. Bootstrap installers explicitly reset managed clones in
+that case; this remains separate from the interactive ``hermes update``
+command, which preserves local-only commits by default.
 
 Fixes the bootstrap failure seen in #53257 and desktop update paths that run
 ``install.ps1`` / ``install.sh`` non-interactively.
