@@ -9121,7 +9121,8 @@ def orchestration_health(
     request_rows = conn.execute(
         "SELECT request_id, COUNT(*) AS cards, "
         "MAX(orchestration_depth) AS max_depth "
-        "FROM tasks WHERE request_id IS NOT NULL GROUP BY request_id"
+        "FROM tasks WHERE request_id IS NOT NULL AND status != 'archived' "
+        "GROUP BY request_id"
     ).fetchall()
     card_counts = [int(row["cards"]) for row in request_rows]
     max_depth = max(
@@ -9131,13 +9132,16 @@ def orchestration_health(
     cards_total = sum(card_counts)
 
     run_rows = conn.execute(
-        "SELECT task_id, COUNT(*) AS attempts FROM task_runs GROUP BY task_id"
+        "SELECT r.task_id, COUNT(*) AS attempts FROM task_runs r "
+        "JOIN tasks t ON t.id = r.task_id WHERE t.status != 'archived' "
+        "GROUP BY r.task_id"
     ).fetchall()
     retries_by_task = [max(0, int(row["attempts"]) - 1) for row in run_rows]
     latency = conn.execute(
         f"SELECT AVG(completed_at - created_at) AS avg_s, "
         f"MAX(completed_at - created_at) AS max_s FROM tasks "
         f"WHERE status IN ({marks}) AND completed_at IS NOT NULL "
+        f"AND status != 'archived' "
         f"AND completed_at >= created_at",
         terminal,
     ).fetchone()

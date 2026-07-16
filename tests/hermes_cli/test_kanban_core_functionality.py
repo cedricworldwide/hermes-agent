@@ -527,6 +527,44 @@ def test_orchestration_health_is_bounded_and_content_free(kanban_home):
         conn.close()
 
 
+def test_orchestration_health_excludes_archived_history(kanban_home):
+    """Archived request graphs must not keep active health alarms raised."""
+    conn = kb.connect()
+    try:
+        archived_ids = [
+            kb.create_task(
+                conn,
+                title=f"historical-{i}",
+                assignee="worker",
+                request_id="historical-request",
+                root_task_id="historical-root",
+                orchestration_depth=1,
+            )
+            for i in range(3)
+        ]
+        for task_id in archived_ids:
+            assert kb.archive_task(conn, task_id)
+
+        kb.create_task(
+            conn,
+            title="current",
+            assignee="worker",
+            request_id="current-request",
+            root_task_id="current-root",
+            orchestration_depth=0,
+        )
+
+        health = kb.orchestration_health(conn, card_limit=2, depth_limit=0)
+        assert health["requests"] == 1
+        assert health["cards"] == 1
+        assert health["cards_per_request_max"] == 1
+        assert health["max_orchestration_depth"] == 0
+        assert "request_card_limit_exceeded" not in health["alarms"]
+        assert "orchestration_depth_exceeded" not in health["alarms"]
+    finally:
+        conn.close()
+
+
 def test_orchestration_health_uses_recent_activity_for_staleness(kanban_home):
     conn = kb.connect()
     try:
