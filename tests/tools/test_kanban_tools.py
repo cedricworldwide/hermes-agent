@@ -56,7 +56,8 @@ def test_kanban_tools_visible_with_env_var(monkeypatch, tmp_path):
     kanban = {n for n in names if n and n.startswith("kanban_")}
     expected = {
         "kanban_show", "kanban_complete", "kanban_block", "kanban_heartbeat",
-        "kanban_comment",
+        "kanban_comment", "kanban_attach", "kanban_attach_url",
+        "kanban_attachments",
     }
     assert kanban == expected, f"expected {expected}, got {kanban}"
 
@@ -149,10 +150,17 @@ def test_kanban_tools_visible_with_toolset_config(monkeypatch, tmp_path):
 
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
-    """Simulate being a worker: HERMES_HOME isolated, HERMES_KANBAN_TASK set
-    after we've created the task."""
+    """Worker fixture with legacy follow-up creation explicitly enabled.
+
+    Production defaults keep worker card creation disabled.  Handler tests
+    that exercise the optional creation surface opt in here deliberately.
+    """
     home = tmp_path / ".hermes"
     home.mkdir()
+    (home / "config.yaml").write_text(
+        "kanban:\n  workers_can_create_cards: true\n",
+        encoding="utf-8",
+    )
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
@@ -658,7 +666,7 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
     assert "error" in d
     assert "Goal completion rejected by judge" in d["error"]
     assert "missing verification evidence" in d["error"]
-    assert f"parents=[{goal_task_id}]" in d["error"]
+    assert "block the task with the unmet requirement" in d["error"]
 
     # Verify the task is NOT completed in the DB
     conn2 = kb.connect()
@@ -818,6 +826,12 @@ def test_block_goal_mode_allows_dependency_kind(monkeypatch, tmp_path):
     from hermes_cli import kanban_db as kb
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    conn = kb.connect()
+    try:
+        parent = kb.create_task(conn, title="unfinished prerequisite", assignee="other")
+        kb.link_tasks(conn, parent_id=parent, child_id=tid)
+    finally:
+        conn.close()
     out = kt._handle_block({"reason": "waiting on another task", "kind": "dependency"})
     d = json.loads(out)
     assert d.get("ok") is True
@@ -1078,6 +1092,26 @@ def test_create_no_worker_task_stays_scratch(monkeypatch, worker_env):
         child = kb.get_task(conn, d["task_id"])
         assert child.workspace_kind == "scratch"
         assert child.workspace_path is None
+    finally:
+        conn.close()
+
+
+def test_create_stamps_request_from_session_and_turn(monkeypatch, worker_env):
+    """Normal model-tool dispatch groups orchestrator cards by user turn."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    d = json.loads(kt._handle_create(
+        {"title": "orchestrated", "assignee": "peer"},
+        session_id="discord-session",
+        turn_id="turn-42",
+    ))
+    assert d["ok"] is True
+    conn = kb.connect()
+    try:
+        task = kb.get_task(conn, d["task_id"])
+        assert task.request_id == "discord-session:turn-42"
     finally:
         conn.close()
 
@@ -1523,7 +1557,8 @@ def test_kanban_guidance_in_worker_prompt(monkeypatch, tmp_path):
     assert "kanban_show()" in prompt
     assert "kanban_complete" in prompt
     assert "kanban_block" in prompt
-    assert "kanban_create" in prompt
+    assert "kanban_create" not in prompt
+    assert "unfinished parent task" in prompt
     # Anti-shell guidance
     assert "Do not shell out" in prompt or "tools — they work" in prompt
 
@@ -2265,7 +2300,9 @@ def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env,
     home = tmp_path / "gate-home" / ".hermes"
     home.mkdir(parents=True)
     (home / "config.yaml").write_text(
-        "kanban:\n  auto_subscribe_on_create: false\n"
+        "kanban:\n"
+        "  auto_subscribe_on_create: false\n"
+        "  workers_can_create_cards: true\n"
     )
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")

@@ -1149,6 +1149,8 @@ def _handle_create(args: dict, **kw) -> str:
                 )
 
             parent_agent = kw.get("parent_agent")
+            caller_session_id = str(kw.get("session_id") or session_id or "").strip()
+            caller_turn_id = str(kw.get("turn_id") or "").strip()
             request_id = None
             orchestration_depth = 0
             root_task_id = None
@@ -1176,6 +1178,13 @@ def _handle_create(args: dict, **kw) -> str:
                         "explicitly authorize Kanban/background/cross-profile work."
                     )
                 request_id = request_budget_key(parent_agent)
+            elif not is_worker and caller_session_id and caller_turn_id:
+                # Normal model-tool dispatch does not carry a parent Agent
+                # object, but it does carry the stable session + turn
+                # identity.  Stamp it so request aggregation, card budgets,
+                # stalled-request reconciliation, and final reporting do not
+                # silently fail open with request_id=NULL.
+                request_id = f"{caller_session_id}:{caller_turn_id}"
 
             # Inherit the spawning worker's own task workspace when the
             # caller didn't specify one (see resolution note above).

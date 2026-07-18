@@ -130,6 +130,40 @@ def test_kanban_notifier_claim_prevents_second_watcher_send(tmp_path, monkeypatc
     assert adapter2.sent == []
 
 
+def test_kanban_notifier_reports_block_loop_escalation(tmp_path, monkeypatch):
+    db_path = tmp_path / "block-loop.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn, title="looping task", assignee="worker",
+            session_id="discord-origin-session",
+        )
+        kb.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat-1",
+            chat_type="private",
+        )
+        assert kb.block_task(conn, tid, reason="need review", kind="needs_input")
+        assert kb.unblock_task(conn, tid)
+        assert kb.block_task(conn, tid, reason="still need review", kind="needs_input")
+        assert kb.get_task(conn, tid).status == "triage"
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    texts = [row["text"] for row in adapter.sent]
+    assert any("blocked" in text for text in texts)
+    assert any("escalated to triage" in text for text in texts)
+    assert len(adapter.woken) == 2
+    rows = _outbox_rows(tid)
+    assert {row["event_kind"] for row in rows} == {"blocked", "block_loop_detected"}
+    assert all(row["wake_status"] == "woken" for row in rows)
+
+
 def test_kanban_notifier_persists_if_adapter_disconnects(tmp_path, monkeypatch):
     db_path = tmp_path / "adapter-disconnect.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))

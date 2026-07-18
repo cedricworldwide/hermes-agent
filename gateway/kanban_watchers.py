@@ -155,6 +155,7 @@ class GatewayKanbanWatchersMixin:
         visible_kinds = (
             "completed", "failed", "blocked", "gave_up", "crashed",
             "timed_out", "status", "archived", "unblocked", "cancelled",
+            "block_loop_detected", "stalled",
         )
 
         def _boards() -> list[str]:
@@ -246,6 +247,16 @@ class GatewayKanbanWatchersMixin:
                 msg = f"⏸ {board_tag}{tag}Kanban {sub['task_id']} blocked"
                 if reason:
                     msg += f": {reason}"
+            elif kind == "block_loop_detected":
+                reason = str(payload.get("reason") or "repeated block")[:160]
+                count = int(payload.get("recurrences") or 0)
+                msg = (
+                    f"⚠ {board_tag}{tag}Kanban {sub['task_id']} escalated to "
+                    f"triage after {count or 'repeated'} blocks: {reason}"
+                )
+            elif kind == "stalled":
+                reason = str(payload.get("reason") or "no legal continuation")[:160]
+                msg = f"⚠ {board_tag}{tag}Kanban {sub['task_id']} stalled: {reason}"
             elif kind == "gave_up":
                 terminal = str(payload.get("terminal_status") or "failed")
                 msg = (
@@ -280,7 +291,7 @@ class GatewayKanbanWatchersMixin:
             wake_payload = None
             wake_kinds = {
                 "completed", "failed", "gave_up", "crashed", "timed_out",
-                "blocked", "cancelled",
+                "blocked", "cancelled", "block_loop_detected", "stalled",
             }
             session_id = getattr(task, "session_id", None) if task else None
             if (
@@ -1046,7 +1057,7 @@ class GatewayKanbanWatchersMixin:
                 # re-ran the migration on a second connection, racing
                 # the first. See the matching comment in
                 # `_kanban_notifier_watcher` and issue #21378.
-                return _kb.dispatch_once(
+                result = _kb.dispatch_once(
                     conn,
                     board=slug,
                     max_spawn=max_spawn,
@@ -1056,6 +1067,14 @@ class GatewayKanbanWatchersMixin:
                     default_assignee=default_assignee,
                     max_in_progress_per_profile=max_in_progress_per_profile,
                 )
+                stalled = _kb.reconcile_silent_subscriptions(conn)
+                if stalled:
+                    logger.warning(
+                        "kanban dispatcher [%s]: reported %d stalled subscribed request(s)",
+                        slug,
+                        stalled,
+                    )
+                return result
             except sqlite3.DatabaseError as exc:
                 if _is_corrupt_board_db_error(exc):
                     disabled_corrupt_boards[slug] = (fingerprint, time.monotonic())

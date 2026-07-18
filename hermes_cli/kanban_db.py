@@ -3670,6 +3670,136 @@ def recompute_ready(
     return promoted
 
 
+def reconcile_silent_subscriptions(conn: sqlite3.Connection) -> int:
+    """Emit one durable ``stalled`` event for a subscribed inert workgraph.
+
+    This is the state-based safety net behind event-driven reporting.  It does
+    not poll workers or change task status: it only identifies subscribed
+    requests that are non-terminal but have neither active work nor a valid
+    parent dependency.  A state fingerprint makes repeated dispatcher ticks
+    quiet until the graph changes.
+
+    Ordinary ``blocked`` and ``block_loop_detected`` transitions already have
+    their own reportable events and are therefore not duplicated here.
+    Returns the number of newly emitted events.
+    """
+    subscribed = conn.execute(
+        "SELECT DISTINCT s.task_id, t.request_id, t.root_task_id "
+        "FROM kanban_notify_subs s JOIN tasks t ON t.id = s.task_id "
+        "WHERE t.status != 'archived' ORDER BY s.task_id"
+    ).fetchall()
+    scopes: dict[tuple[str, str], str] = {}
+    for row in subscribed:
+        request_id = str(row["request_id"] or "").strip()
+        root_id = str(row["root_task_id"] or row["task_id"])
+        key = ("request", request_id) if request_id else ("root", root_id)
+        scopes.setdefault(key, str(row["task_id"]))
+
+    emitted = 0
+    active_statuses = {"scheduled", "ready", "running", "review"}
+    with write_txn(conn):
+        for (scope_kind, scope_id), anchor_id in scopes.items():
+            if scope_kind == "request":
+                members = conn.execute(
+                    "SELECT id, status FROM tasks "
+                    "WHERE request_id = ? AND status != 'archived' ORDER BY id",
+                    (scope_id,),
+                ).fetchall()
+            else:
+                members = conn.execute(
+                    "SELECT id, status FROM tasks "
+                    "WHERE (id = ? OR root_task_id = ?) "
+                    "AND status != 'archived' ORDER BY id",
+                    (scope_id, scope_id),
+                ).fetchall()
+            if not members:
+                continue
+            statuses = {str(row["status"]) for row in members}
+            if statuses <= TERMINAL_STATUSES or statuses & active_statuses:
+                continue
+
+            member_ids = [str(row["id"]) for row in members]
+            marks = ",".join("?" for _ in member_ids)
+
+            # Do not duplicate the explicit report emitted for the current
+            # human-block or recurrence-escalation transition.  Looking at
+            # the latest lifecycle event (rather than any historical block)
+            # ensures a later manual move to triage still gets reconciled.
+            lifecycle_event = conn.execute(
+                f"SELECT id, kind FROM task_events WHERE task_id IN ({marks}) "
+                "AND kind IN ('blocked', 'block_loop_detected', 'unblocked', "
+                "'status', 'promoted', 'claimed', 'spawned', 'completed', "
+                "'failed', 'cancelled', 'timed_out', 'gave_up', 'crashed', "
+                "'dependency_wait') ORDER BY id DESC LIMIT 1",
+                member_ids,
+            ).fetchone()
+            lifecycle_kind = lifecycle_event["kind"] if lifecycle_event else None
+            if (
+                ("blocked" in statuses and lifecycle_kind == "blocked")
+                or ("triage" in statuses and lifecycle_kind == "block_loop_detected")
+            ):
+                continue
+
+            # A todo task with an unfinished parent is legally waiting.  The
+            # parent's own transition/report is responsible for continuation.
+            todo_ids = [
+                str(row["id"]) for row in members if row["status"] == "todo"
+            ]
+            legally_waiting = False
+            for todo_id in todo_ids:
+                parent = conn.execute(
+                    "SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
+                    "WHERE l.child_id = ? AND p.status NOT IN "
+                    "('done', 'failed', 'timed_out', 'cancelled', 'archived') "
+                    "LIMIT 1",
+                    (todo_id,),
+                ).fetchone()
+                if parent is not None:
+                    legally_waiting = True
+                    break
+            if legally_waiting:
+                continue
+
+            state = {
+                "members": [
+                    (str(row["id"]), str(row["status"])) for row in members
+                ],
+                "lifecycle_event_id": (
+                    int(lifecycle_event["id"]) if lifecycle_event else 0
+                ),
+            }
+            fingerprint = hashlib.sha256(
+                json.dumps(state, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:20]
+            latest = conn.execute(
+                "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (anchor_id,),
+            ).fetchone()
+            if latest is not None and latest["kind"] == "stalled":
+                try:
+                    old_payload = json.loads(latest["payload"] or "{}")
+                except (TypeError, ValueError):
+                    old_payload = {}
+                if old_payload.get("fingerprint") == fingerprint:
+                    continue
+
+            status_text = ", ".join(sorted(statuses))
+            _append_event(
+                conn,
+                anchor_id,
+                "stalled",
+                {
+                    "reason": f"nonterminal request has no legal next action ({status_text})",
+                    "fingerprint": fingerprint,
+                    "request_id": scope_id if scope_kind == "request" else None,
+                    "member_count": len(members),
+                },
+            )
+            emitted += 1
+    return emitted
+
+
 # ---------------------------------------------------------------------------
 # Claim / complete / block
 # ---------------------------------------------------------------------------
@@ -5206,6 +5336,27 @@ def block_task(
             and cur_row["block_recurrences"] is not None
             else 0
         )
+
+        # Dependency blocks are only meaningful for unfinished *parents*.
+        # Waiting for a child (most commonly an independent review card) is a
+        # downstream handoff: the producer must complete so the child can be
+        # promoted.  Without this direction check a parentless task is routed
+        # to ``todo`` and ``recompute_ready`` immediately promotes it again,
+        # producing an unbounded spawn -> dependency_wait loop.
+        if kind == "dependency":
+            unfinished_parents = conn.execute(
+                "SELECT t.id FROM tasks t "
+                "JOIN task_links l ON l.parent_id = t.id "
+                "WHERE l.child_id = ? "
+                "AND t.status NOT IN ('done', 'archived') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if unfinished_parents is None:
+                raise ValueError(
+                    "dependency blocks require an unfinished parent task; "
+                    "if you are waiting for a review or other child task, "
+                    "complete this stage to release that child"
+                )
 
         # Dependency blocks never enter the human ``blocked`` bucket — they
         # wait in ``todo`` and let ``recompute_ready`` gate on parents. Routing

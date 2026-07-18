@@ -138,11 +138,29 @@ def test_block_loop_detected_event_emitted(kanban_home: Path) -> None:
 def test_dependency_block_routes_to_todo(kanban_home: Path) -> None:
     """Dependency waits never enter the human 'blocked' bucket."""
     with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="worker")
         tid = _running_task(conn)
+        kb.link_tasks(conn, parent_id=parent, child_id=tid)
         assert kb.block_task(conn, tid, reason="need X first", kind="dependency")
         t = kb.get_task(conn, tid)
         assert t.status == "todo"
         assert t.block_kind == "dependency"
+
+
+def test_dependency_block_without_unfinished_parent_is_rejected(
+    kanban_home: Path,
+) -> None:
+    """A producer cannot park itself waiting for its own review child."""
+    with kb.connect_closing() as conn:
+        producer = _running_task(conn, title="producer")
+        review = kb.create_task(
+            conn, title="review", assignee="reviewer", parents=(producer,),
+        )
+        with pytest.raises(ValueError, match="complete this stage"):
+            kb.block_task(
+                conn, producer, reason=f"waiting for {review}", kind="dependency",
+            )
+        assert kb.get_task(conn, producer).status == "running"
 
 
 def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
@@ -160,6 +178,35 @@ def test_dependency_then_parent_done_promotes(kanban_home: Path) -> None:
         kb.complete_task(conn, parent, result="done")
         kb.recompute_ready(conn)
         assert kb.get_task(conn, child).status == "ready"
+
+
+def test_reconciler_reports_orphan_todo_once(kanban_home: Path) -> None:
+    """A subscribed nonterminal graph cannot become silently inert."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="orphan", assignee="worker")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))
+        kb.add_notify_sub(
+            conn, task_id=tid, platform="discord", chat_id="channel",
+        )
+        assert kb.reconcile_silent_subscriptions(conn) == 1
+        assert kb.reconcile_silent_subscriptions(conn) == 0
+        events = [e for e in kb.list_events(conn, tid) if e.kind == "stalled"]
+        assert len(events) == 1
+        assert "no legal next action" in events[0].payload["reason"]
+
+
+def test_reconciler_accepts_valid_parent_wait(kanban_home: Path) -> None:
+    with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="worker")
+        child = kb.create_task(
+            conn, title="child", assignee="worker", parents=(parent,),
+        )
+        kb.add_notify_sub(
+            conn, task_id=child, platform="discord", chat_id="channel",
+        )
+        assert kb.get_task(conn, child).status == "todo"
+        assert kb.reconcile_silent_subscriptions(conn) == 0
 
 
 # ---------------------------------------------------------------------------
