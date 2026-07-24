@@ -593,6 +593,7 @@ class GatewayKanbanWatchersMixin:
                 await asyncio.to_thread(
                     self._finish_kanban_wake, kb, board, row,
                 )
+
             except Exception as exc:
                 safe_error = redact_sensitive_text(
                     f"{type(exc).__name__}: {exc}", force=True,
