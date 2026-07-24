@@ -911,47 +911,47 @@ class TestCmdUpdateBranchFlag:
 class TestCmdUpdateCheckBranchFlag:
     """``hermes update --check --branch <name>`` honors the branch override.
 
-    The check path used to call ``git rev-list HEAD..origin/<branch> --count``
-    with ``check=True``. When the branch didn't exist on origin, the fetch
-    silently succeeded (no refspec) but rev-list exited 128 and a raw
-    ``CalledProcessError`` propagated to the user. These tests pin the
-    friendlier behavior: detect-the-missing-ref before rev-list, exit 1
-    with a clear message.
+    The check must query the actual origin tip without fetching it into the
+    checkout. Missing branches get a friendly error rather than a raw Git or
+    Python traceback.
     """
 
     def _check_side_effect(
         self,
         target_branch: str,
         *,
-        verify_ok: bool = True,
+        branch_exists: bool = True,
         commit_count: str = "0",
-        upstream_fetch_ok: bool = True,
+        head_sha: str = "local-sha",
+        remote_sha: str = "remote-sha",
+        object_exists: bool = True,
     ):
         """Mock side-effect for the _cmd_update_check git pipeline.
 
-        - ``target_branch``      what we expect compare ref to point at
-        - ``verify_ok``          if False, ``git rev-parse --verify --quiet
-                                 origin/<branch>`` fails (branch missing
-                                 on origin)
-        - ``commit_count``       rev-list count (0 = up-to-date)
-        - ``upstream_fetch_ok``  if False, ``git fetch upstream`` fails
-                                 (forces fallback to origin on branch==main)
+        ``ls-remote`` advertises the origin tip, while ``cat-file`` controls
+        whether an exact count is possible without fetching.
         """
 
         def side_effect(cmd, **kwargs):
             joined = " ".join(str(c) for c in cmd)
 
-            if "fetch" in joined and "upstream" in joined:
-                rc = 0 if upstream_fetch_ok else 128
-                err = "" if upstream_fetch_ok else "fatal: 'upstream' does not appear to be a git repository\n"
-                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr=err)
+            if "ls-remote" in joined:
+                if not branch_exists:
+                    return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="")
+                ref = f"refs/heads/{target_branch}"
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"{remote_sha}\t{ref}\n", stderr=""
+                )
 
-            if "fetch" in joined and "origin" in joined:
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[-2:] == ["rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"{head_sha}\n", stderr=""
+                )
 
-            if "rev-parse" in joined and "--verify" in joined:
-                rc = 0 if verify_ok else 1
-                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+            if "cat-file" in joined:
+                return subprocess.CompletedProcess(
+                    cmd, 0 if object_exists else 1, stdout="", stderr=""
+                )
 
             if "rev-list" in joined:
                 return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_count}\n", stderr="")
@@ -967,21 +967,19 @@ class TestCmdUpdateCheckBranchFlag:
     ):
         """--check --branch bb/gui compares against origin/bb/gui, never origin/main."""
         mock_run.side_effect = self._check_side_effect(
-            target_branch="bb/gui", verify_ok=True, commit_count="2"
+            target_branch="bb/gui", commit_count="2"
         )
         args = SimpleNamespace(check=True, branch="bb/gui")
 
         cmd_update(args)
 
         commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
-        # Non-main branch skips upstream probe entirely.
-        assert not any("fetch" in c and "upstream" in c for c in commands), commands
-        # Verify and rev-list both target origin/bb/gui.
-        verify_cmds = [c for c in commands if "rev-parse" in c and "--verify" in c]
-        assert any("origin/bb/gui" in c for c in verify_cmds), verify_cmds
+        assert not any("fetch" in c for c in commands), commands
+        ls_remote_cmds = [c for c in commands if "ls-remote" in c]
+        assert any("origin refs/heads/bb/gui" in c for c in ls_remote_cmds)
         rev_list_cmds = [c for c in commands if "rev-list" in c]
-        assert any("origin/bb/gui" in c for c in rev_list_cmds), rev_list_cmds
-        assert not any("origin/main" in c for c in rev_list_cmds), rev_list_cmds
+        assert any("remote-sha" in c for c in rev_list_cmds), rev_list_cmds
+        assert "2 commits behind origin/bb/gui" in capsys.readouterr().out
 
     @patch("hermes_cli.config.detect_install_method", return_value="git")
     @patch("subprocess.run")
@@ -994,7 +992,7 @@ class TestCmdUpdateCheckBranchFlag:
         and dumped a Python traceback to stdout.
         """
         mock_run.side_effect = self._check_side_effect(
-            target_branch="ghost", verify_ok=False
+            target_branch="ghost", branch_exists=False
         )
         args = SimpleNamespace(check=True, branch="ghost")
 
@@ -1010,29 +1008,50 @@ class TestCmdUpdateCheckBranchFlag:
         assert "ghost" in out
         assert "not found" in out
 
-        # rev-list must never have been called once verify failed.
+        # rev-list must never have been called once ls-remote reported no ref.
         commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
         assert not any("rev-list" in c for c in commands), commands
 
     @patch("hermes_cli.config.detect_install_method", return_value="git")
     @patch("subprocess.run")
-    def test_check_default_main_still_prefers_upstream(
+    def test_check_default_main_queries_origin_without_fetching(
         self, mock_run, _mock_method, capsys
     ):
-        """No --branch (or --branch=None) preserves the upstream-then-origin probe."""
+        """The default check follows the same origin/main that update applies."""
         mock_run.side_effect = self._check_side_effect(
-            target_branch="main", verify_ok=True, commit_count="0"
+            target_branch="main",
+            commit_count="0",
+            head_sha="same-sha",
+            remote_sha="same-sha",
         )
         args = SimpleNamespace(check=True, branch=None)
 
         cmd_update(args)
 
         commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
-        # Should have tried upstream first.
-        assert any("fetch" in c and "upstream" in c for c in commands), commands
-        # Compare ref is upstream/main (upstream fetch succeeded).
-        rev_list_cmds = [c for c in commands if "rev-list" in c]
-        assert any("upstream/main" in c for c in rev_list_cmds), rev_list_cmds
+        assert any(
+            "ls-remote --exit-code --heads origin refs/heads/main" in c
+            for c in commands
+        ), commands
+        assert not any("fetch" in c or "upstream" in c for c in commands), commands
+        assert "Already up to date" in capsys.readouterr().out
+
+    @patch("hermes_cli.config.detect_install_method", return_value="git")
+    @patch("subprocess.run")
+    def test_check_local_ahead_is_not_reported_as_update(
+        self, mock_run, _mock_method, capsys
+    ):
+        """Different tips are current when HEAD already contains origin."""
+        mock_run.side_effect = self._check_side_effect(
+            target_branch="main",
+            commit_count="0",
+            head_sha="local-ahead",
+            remote_sha="remote-ancestor",
+        )
+
+        cmd_update(SimpleNamespace(check=True, branch=None))
+
+        assert "Already up to date" in capsys.readouterr().out
 
 
 class TestCmdUpdateZipBranchRefusal:

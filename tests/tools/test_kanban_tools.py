@@ -57,11 +57,34 @@ def test_kanban_tools_visible_with_env_var(monkeypatch, tmp_path):
     kanban = {n for n in names if n and n.startswith("kanban_")}
     expected = {
         "kanban_show", "kanban_complete", "kanban_block", "kanban_heartbeat",
-        "kanban_comment", "kanban_create", "kanban_link",
-        "kanban_attach", "kanban_attach_url",
+        "kanban_comment", "kanban_attach", "kanban_attach_url",
         "kanban_attachments",
     }
     assert kanban == expected, f"expected {expected}, got {kanban}"
+
+
+def test_worker_create_visibility_requires_operator_opt_in(monkeypatch, tmp_path):
+    """Worker fan-out is hidden unless the operator explicitly enables it."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fake")
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        "kanban:\n  workers_can_create_cards: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    import tools.kanban_tools  # ensure registered
+    from tools.registry import invalidate_check_fn_cache, registry
+    from toolsets import resolve_toolset
+
+    invalidate_check_fn_cache()
+    schema = registry.get_definitions(
+        set(resolve_toolset("hermes-cli")), quiet=True
+    )
+    names = {s["function"].get("name") for s in schema if "function" in s}
+    assert "kanban_create" in names
+    assert "kanban_link" not in names
 
 
 def test_kanban_worker_env_overrides_profile_toolset_filter(monkeypatch, tmp_path):
@@ -1023,6 +1046,148 @@ def test_create_happy_path(worker_env):
         conn.close()
 
 
+def test_worker_create_handler_defaults_to_denied(monkeypatch, worker_env):
+    """Direct handler calls cannot bypass the schema-level worker gate."""
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr(kt, "load_config", lambda: {})
+    out = kt._handle_create({"title": "unauthorized", "assignee": "peer"})
+    assert "Worker-created cards are disabled" in json.loads(out)["error"]
+
+
+def test_worker_create_rejects_missing_assigned_card(monkeypatch, worker_env):
+    """A stale or forged worker marker cannot create unscoped cards."""
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_missing")
+    out = kt._handle_create({"title": "unscoped", "assignee": "peer"})
+    assert "does not exist on this board" in json.loads(out)["error"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_runtime_seconds", 0),
+        ("goal_max_turns", -1),
+    ],
+)
+def test_create_rejects_non_positive_execution_budgets(
+    field, value, worker_env,
+):
+    """Zero/negative values cannot bypass runtime or turn ceilings."""
+    from tools import kanban_tools as kt
+
+    out = kt._handle_create({
+        "title": "invalid budget",
+        "assignee": "peer",
+        field: value,
+    })
+    assert f"{field} must be positive" in json.loads(out)["error"]
+
+
+def test_create_requires_current_request_durable_authorization(
+    monkeypatch, worker_env,
+):
+    """Only the raw current turn can authorize top-level durable fan-out."""
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+
+    class Parent:
+        session_id = "session-current-request"
+        _current_turn_id = "turn-7"
+        _current_user_request = "Please summarize the current repository."
+
+    parent = Parent()
+    denied = json.loads(kt._handle_create(
+        {"title": "background review", "assignee": "peer"},
+        parent_agent=parent,
+    ))
+    assert "current-request gate" in denied["error"]
+
+    parent._current_user_request = (
+        "Please create a durable Kanban task for a peer to review this."
+    )
+    allowed = json.loads(kt._handle_create(
+        {"title": "background review", "assignee": "peer"},
+        parent_agent=parent,
+    ))
+    assert allowed["ok"] is True
+    with kb.connect() as conn:
+        task = kb.get_task(conn, allowed["task_id"])
+    assert task is not None
+    assert task.request_id == "session-current-request:turn-7"
+
+
+def test_worker_create_inherits_request_limits_and_is_idempotent(
+    monkeypatch, worker_env,
+):
+    """Worker fan-out stays inside one bounded request and dependency tree."""
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr(
+        kt,
+        "load_config",
+        lambda: {
+            "kanban": {
+                "workers_can_create_cards": True,
+                "max_cards_per_request": 2,
+                "max_dependency_depth": 2,
+                "default_max_runtime_seconds": 120,
+                "default_goal_max_turns": 7,
+            }
+        },
+    )
+    with kb.connect() as conn:
+        scoped_parent = kb.create_task(
+            conn,
+            title="bounded parent",
+            assignee="test-worker",
+            request_id="request-bounded-tool",
+            root_task_id="root-bounded-tool",
+            orchestration_depth=1,
+        )
+    monkeypatch.setenv("HERMES_KANBAN_TASK", scoped_parent)
+
+    args = {
+        "title": "bounded child",
+        "assignee": "peer",
+        "max_runtime_seconds": 999,
+        "goal_max_turns": 99,
+    }
+    first = json.loads(kt._handle_create(args))
+    duplicate = json.loads(kt._handle_create(args))
+    assert first["ok"] is True
+    assert duplicate["task_id"] == first["task_id"]
+
+    with kb.connect() as conn:
+        child = kb.get_task(conn, first["task_id"])
+    assert child is not None
+    assert child.request_id == "request-bounded-tool"
+    assert child.root_task_id == "root-bounded-tool"
+    assert child.orchestration_depth == 2
+    assert child.max_runtime_seconds == 120
+    assert child.goal_max_turns == 7
+    assert child.idempotency_key is not None
+    assert child.idempotency_key.startswith("request:")
+
+    over_budget = json.loads(kt._handle_create({
+        "title": "third request card",
+        "assignee": "peer",
+    }))
+    assert "card budget exhausted" in over_budget["error"]
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", child.id)
+    too_deep = json.loads(kt._handle_create({
+        "title": "depth three",
+        "assignee": "reviewer",
+        "parents": [child.id],
+    }))
+    assert "dependency depth budget exceeded" in too_deep["error"]
+
+
 def test_create_default_child_isolates_materialized_scratch_workspace(
     monkeypatch, worker_env,
 ):
@@ -1279,6 +1444,10 @@ def test_create_cross_profile_project_children_keep_isolated_worktree_routing(
     profile_b = tmp_path / "profiles" / "worker"
     profile_a.mkdir(parents=True)
     profile_b.mkdir(parents=True)
+    (profile_b / "config.yaml").write_text(
+        "kanban:\n  workers_can_create_cards: true\n",
+        encoding="utf-8",
+    )
     repo = tmp_path / "repo"
     repo.mkdir()
     shared_db = tmp_path / "shared-kanban.db"
@@ -1580,7 +1749,8 @@ def test_create_rejects_non_list_skills(worker_env):
     assert json.loads(out).get("error")
 
 
-def test_link_happy_path(worker_env):
+def test_link_happy_path(monkeypatch, worker_env):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     from hermes_cli import kanban_db as kb
     conn = kb.connect()
     try:
@@ -1594,20 +1764,23 @@ def test_link_happy_path(worker_env):
     assert d["ok"] is True
 
 
-def test_link_rejects_self_reference(worker_env):
+def test_link_rejects_self_reference(monkeypatch, worker_env):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     from tools import kanban_tools as kt
     out = kt._handle_link({"parent_id": worker_env, "child_id": worker_env})
     assert json.loads(out).get("error")
 
 
-def test_link_rejects_missing_args(worker_env):
+def test_link_rejects_missing_args(monkeypatch, worker_env):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     from tools import kanban_tools as kt
     assert json.loads(kt._handle_link({"parent_id": "x"})).get("error")
     assert json.loads(kt._handle_link({"child_id": "y"})).get("error")
 
 
-def test_link_rejects_cycle(worker_env):
+def test_link_rejects_cycle(monkeypatch, worker_env):
     """A → B, then try to link B → A."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     from hermes_cli import kanban_db as kb
     conn = kb.connect()
     try:
@@ -1618,6 +1791,14 @@ def test_link_rejects_cycle(worker_env):
     from tools import kanban_tools as kt
     out = kt._handle_link({"parent_id": b, "child_id": a})
     assert json.loads(out).get("error")
+
+
+def test_worker_link_handler_is_orchestrator_only(worker_env):
+    """A stale schema or direct call cannot let a worker rewire the board."""
+    from tools import kanban_tools as kt
+
+    out = kt._handle_link({"parent_id": worker_env, "child_id": worker_env})
+    assert "orchestrator-only" in json.loads(out)["error"]
 
 
 def test_unblock_happy_path(monkeypatch, worker_env):
@@ -1885,8 +2066,8 @@ def test_kanban_guidance_prompt_size_bounded(monkeypatch, tmp_path):
 # kanban_unblock) must refuse to operate
 # on any OTHER task id, even if the caller supplies an explicit `task_id`
 # argument. Workers legitimately call kanban_show / kanban_list /
-# kanban_comment / kanban_create / kanban_link on other tasks, so those
-# are unrestricted.
+# kanban_comment may target other tasks for handoff. Worker creation is
+# separately operator-gated, and link remains orchestrator-only.
 #
 # Orchestrator profiles (no HERMES_KANBAN_TASK in env) are intentionally
 # exempt — their job is routing, and they sometimes close out child
@@ -2587,6 +2768,7 @@ def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env,
         "  workers_can_create_cards: true\n"
     )
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "channel-1")
 

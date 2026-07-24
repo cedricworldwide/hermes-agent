@@ -2455,6 +2455,16 @@ def delegate_task(
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
 
+    # Prompt and skill text may recommend delegation, but only the raw current
+    # user turn can authorize it.  Keep this import local so loading the tool
+    # module does not pull CLI/config dependencies into every runtime.
+    from agent.orchestration_policy import (
+        assess_request,
+        current_request_text,
+        request_budget_key,
+        reserve_workers,
+    )
+
     # Operator-controlled kill switch — lets the TUI freeze new fan-out
     # when a runaway tree is detected, without interrupting already-running
     # children.  Cleared via the matching `delegation.pause` RPC.
@@ -2553,6 +2563,41 @@ def delegate_task(
             )
         if not task.get("goal", "").strip():
             return tool_error(f"Task {i} is missing a 'goal'.")
+
+    # Apply the immutable, current-request orchestration policy before
+    # constructing any child agents.  The reservation is cumulative for the
+    # whole user turn, preventing a caller from bypassing the limit with
+    # repeated delegate_task calls.
+    full_cfg = {}
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        full_cfg = load_config_readonly() or {}
+    except Exception:
+        full_cfg = {}
+    policy_cfg = full_cfg.get("orchestration") or {}
+    decision = assess_request(
+        current_request_text(parent_agent),
+        config=policy_cfg if isinstance(policy_cfg, dict) else {},
+    )
+    if not decision.allow_delegation:
+        return tool_error(
+            "Delegation denied by the current-request gate: "
+            f"{decision.reason}. Handle this request directly unless the user "
+            "explicitly authorizes bounded delegation."
+        )
+
+    request_limit = min(max_children, decision.max_workers)
+    reserved, remaining = reserve_workers(
+        request_budget_key(parent_agent),
+        len(task_list),
+        request_limit,
+    )
+    if not reserved:
+        return tool_error(
+            f"Delegation request budget exceeded: {len(task_list)} child(ren) "
+            f"requested, {remaining} remaining, limit {request_limit}."
+        )
 
     overall_start = time.monotonic()
     results = []

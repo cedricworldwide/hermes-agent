@@ -113,7 +113,7 @@ def get_available_skills() -> Dict[str, List[str]]:
 # Update check
 # =========================================================================
 
-# Cache update check results for 6 hours to avoid repeated git fetches
+# Cache update check results for 6 hours to avoid repeated remote probes
 _UPDATE_CHECK_CACHE_SECONDS = 6 * 3600
 
 # Sentinel returned when we know an update exists but can't count commits
@@ -170,93 +170,106 @@ def _git_stdout(args: list[str], *, cwd: Path, timeout: int = 5) -> Optional[str
     return (result.stdout or "").strip()
 
 
+def _ls_remote_branch(
+    remote: str, branch: str, *, cwd: Optional[Path] = None
+) -> Optional[str]:
+    """Return a remote branch tip without changing any local Git state."""
+    remote_ref = f"refs/heads/{branch}"
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if _is_ssh_remote(remote):
+        env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "ls-remote",
+                "--exit-code",
+                "--heads",
+                remote,
+                remote_ref,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    for line in (result.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == remote_ref:
+            return fields[0]
+    return None
+
+
 def _check_via_rev(local_rev: str) -> Optional[int]:
     """Compare an embedded git revision to upstream main via ls-remote.
 
     Returns 0 if up-to-date, ``UPDATE_AVAILABLE_NO_COUNT`` if behind,
     or ``None`` on failure.
     """
-    try:
-        result = subprocess.run(
-            ["git", "ls-remote", _UPSTREAM_REPO_URL, "refs/heads/main"],
-            capture_output=True, text=True, timeout=10,
-        )
-    except Exception:
-        return None
-    if result.returncode != 0 or not result.stdout:
-        return None
-    upstream_rev = result.stdout.split()[0]
+    upstream_rev = _ls_remote_branch(_UPSTREAM_REPO_URL, "main")
     if not upstream_rev:
         return None
     return 0 if upstream_rev == local_rev else UPDATE_AVAILABLE_NO_COUNT
 
 
 def _check_via_local_git(repo_dir: Path) -> Optional[int]:
-    """Count commits behind origin/main in a local checkout."""
+    """Compare HEAD with origin/main without mutating the checkout.
+
+    ``ls-remote`` advertises the actual origin tip without updating refs,
+    ``FETCH_HEAD``, reflogs, or ``.git/shallow``. An exact count is returned
+    only when that advertised commit already exists locally; otherwise the
+    presence-only sentinel keeps passive banner checks truly read-only.
+    """
     origin_url = _git_stdout(["remote", "get-url", "origin"], cwd=repo_dir)
-    if _is_official_ssh_remote(origin_url):
-        head_rev = _git_stdout(["rev-parse", "HEAD"], cwd=repo_dir)
-        checked = _check_via_rev(head_rev) if head_rev else None
-        if checked == UPDATE_AVAILABLE_NO_COUNT:
-            return 1
-        return checked
+    if not origin_url:
+        return None
+    # Avoid an SSH authentication prompt for the official repository while
+    # still querying the exact same origin. Forks and other origins retain
+    # their configured URL and are probed with interactive prompts disabled.
+    probe_remote = (
+        _UPSTREAM_REPO_URL if _is_official_ssh_remote(origin_url) else origin_url
+    )
+    target_rev = _ls_remote_branch(probe_remote, "main", cwd=repo_dir)
+    head_rev = _git_stdout(["rev-parse", "HEAD"], cwd=repo_dir)
+    if not target_rev or not head_rev:
+        return None
+    if target_rev == head_rev:
+        return 0
 
-    # Installer checkouts are shallow (`git clone --depth 1`). On a shallow
-    # clone the history stops at a single commit, so a plain `git fetch` would
-    # unshallow the repo (dragging in the whole history) and
-    # `rev-list --count HEAD..origin/main` would report a huge bogus "behind"
-    # number (e.g. "12492 commits behind"). Detect shallow up front: fetch with
-    # --depth 1 to preserve the boundary and compare tip SHAs instead of
-    # counting. Full clones (developers, Docker dev images) keep the exact
-    # count path unchanged. Mirrors the desktop fix in apps/desktop/electron/main.cjs.
-    shallow = _git_stdout(["rev-parse", "--is-shallow-repository"], cwd=repo_dir)
-    is_shallow = shallow == "true"
-
+    # If the object is already local, provide the exact remote-only commit
+    # count. ``cat-file`` and ``rev-list`` are read-only. A shallow install
+    # usually lacks the advertised object and falls back to presence-only.
     try:
-        fetch_args = ["git", "fetch", "origin"]
-        if is_shallow:
-            fetch_args += ["--depth", "1"]
-        fetch_args.append("--quiet")
-        subprocess.run(
-            fetch_args,
-            capture_output=True, timeout=10,
-            cwd=str(repo_dir),
-        )
-    except Exception:
-        pass  # Offline or timeout — use stale refs, that's fine
-
-    if is_shallow:
-        # No history to count across the shallow boundary. `origin/main` may not
-        # be a tracking ref in a `clone --depth 1`, so prefer FETCH_HEAD (just
-        # updated by the fetch above) and fall back to origin/main.
-        head_rev = _git_stdout(["rev-parse", "HEAD"], cwd=repo_dir)
-        target_rev = (
-            _git_stdout(["rev-parse", "FETCH_HEAD"], cwd=repo_dir)
-            or _git_stdout(["rev-parse", "origin/main"], cwd=repo_dir)
-        )
-        if not head_rev or not target_rev:
-            return None
-        return 0 if head_rev == target_rev else UPDATE_AVAILABLE_NO_COUNT
-
-    try:
-        result = subprocess.run(
-            ["git", "rev-list", "--count", "HEAD..origin/main"],
+        object_result = subprocess.run(
+            ["git", "cat-file", "-e", f"{target_rev}^{{commit}}"],
             capture_output=True, text=True, timeout=5,
             cwd=str(repo_dir),
         )
-        if result.returncode == 0:
-            return int(result.stdout.strip())
+        if object_result.returncode == 0:
+            result = subprocess.run(
+                ["git", "rev-list", "--count", f"HEAD..{target_rev}"],
+                capture_output=True, text=True, timeout=5,
+                cwd=str(repo_dir),
+            )
+            if result.returncode == 0:
+                count = int(result.stdout.strip())
+                return count
     except Exception:
         pass
-    return None
+    return UPDATE_AVAILABLE_NO_COUNT
 
 
 def check_for_updates() -> Optional[int]:
     """Check whether a Hermes update is available.
 
     Two paths: if ``HERMES_REVISION`` is set (nix builds embed it), compare
-    it to upstream main via ``git ls-remote``. Otherwise look for a local
-    git checkout and count commits behind ``origin/main``.
+    it to upstream main via ``git ls-remote``. Otherwise compare a local
+    checkout with its actual ``origin/main`` tip without fetching.
 
     Returns the number of commits behind, ``UPDATE_AVAILABLE_NO_COUNT`` (-1)
     if behind but the count is unknown, ``0`` if up-to-date, or ``None`` if

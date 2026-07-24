@@ -9671,12 +9671,65 @@ def _resolve_update_branch(args) -> str:
     return (getattr(args, "branch", None) or "main").strip() or "main"
 
 
+def _ensure_shallow_update_ancestry(
+    git_cmd: list[str], repo_root: Path, branch: str
+) -> bool:
+    """Deepen a shallow clone just enough to establish update ancestry.
+
+    Update checks intentionally do not fetch or mutate the checkout. Applying
+    an update still needs enough parent history for ``pull --ff-only`` to
+    distinguish an ordinary fast-forward from genuinely diverged history.
+    Deepen in bounded increments and let the caller's fail-closed pull path
+    handle any network failure or still-unknown ancestry.
+    """
+    shallow_result = subprocess.run(
+        git_cmd + ["rev-parse", "--is-shallow-repository"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    if shallow_result.returncode != 0 or shallow_result.stdout.strip() != "true":
+        return True
+
+    target = f"origin/{branch}"
+
+    def _has_merge_base() -> bool:
+        return (
+            subprocess.run(
+                git_cmd + ["merge-base", "HEAD", target],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+            ).returncode
+            == 0
+        )
+
+    if _has_merge_base():
+        return True
+
+    for deepen_by in (32, 128, 512, 2048):
+        print(f"→ Deepening shallow history by up to {deepen_by} commits...")
+        deepen_result = subprocess.run(
+            git_cmd + ["fetch", "--deepen", str(deepen_by), "origin", branch],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        if deepen_result.returncode != 0:
+            return False
+        if _has_merge_base():
+            return True
+
+    return False
+
+
 def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
-    """Implement ``hermes update --check``: fetch and report without installing.
+    """Implement a non-mutating ``hermes update --check``.
 
     ``branch`` selects which branch the check compares against. Default is
     "main"; callers can pass another branch to ask "are there new commits
-    on origin/<branch>?" without performing the update.
+    on origin/<branch>?" without fetching or changing refs, ``FETCH_HEAD``,
+    the reflog, or a shallow clone's boundary.
 
     ``branch_explicit`` is True iff the caller passed --branch on the CLI.
     Installs that can't honor non-default branches (e.g. Docker) surface a
@@ -9706,125 +9759,94 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
     if sys.platform == "win32":
         git_cmd = ["git", "-c", "windows.appendAtomically=false"]
 
-    # Fetch only the branch we compare against; prefer upstream as the canonical
-    # reference. A bare `git fetch <remote>` pulls every ref, and this repo has
-    # thousands of auto-generated branches, so scope the fetch to <branch>.
-    # Note: upstream/<branch> may not exist for non-main branches (a fork's
-    # bb/gui has no upstream counterpart), so when the caller picks a
-    # non-default branch we skip the upstream probe and use origin directly.
-    # Installer checkouts are shallow (`git clone --depth 1`). A plain
-    # `git fetch` would unshallow the repo (dragging in the whole history —
-    # the exact cost the shallow clone avoided) and the rev-list count below
-    # would then report a huge bogus "behind" number. Detect shallow up front:
-    # fetch with --depth 1 to preserve the boundary and report presence-only.
-    is_shallow = (
-        subprocess.run(
-            git_cmd + ["rev-parse", "--is-shallow-repository"],
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        == "true"
+    remote_ref = f"refs/heads/{branch}"
+    compare_label = f"origin/{branch}"
+    print("→ Checking origin without modifying the checkout...")
+    query_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    query_env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    remote_result = subprocess.run(
+        git_cmd
+        + ["ls-remote", "--exit-code", "--heads", "origin", remote_ref],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        env=query_env,
     )
-    depth_args = ["--depth", "1"] if is_shallow else []
-
-    if branch == "main":
-        print("→ Fetching from upstream...")
-        fetch_result = subprocess.run(
-            git_cmd + ["fetch"] + depth_args + ["upstream", branch],
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if fetch_result.returncode != 0:
-            # Fallback to origin if upstream doesn't exist
-            print("→ Fetching from origin...")
-            fetch_result = subprocess.run(
-                git_cmd + ["fetch"] + depth_args + ["origin", branch],
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-            )
-            upstream_exists = False
-            compare_branch = f"origin/{branch}"
-        else:
-            upstream_exists = True
-            compare_branch = f"upstream/{branch}"
-    else:
-        # Non-default branch: compare against origin/<branch> directly.
-        print("→ Fetching from origin...")
-        fetch_result = subprocess.run(
-            git_cmd + ["fetch"] + depth_args + ["origin", branch],
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-        )
-        upstream_exists = False
-        compare_branch = f"origin/{branch}"
-
-    if fetch_result.returncode != 0:
-        stderr = fetch_result.stderr.strip()
+    if remote_result.returncode != 0:
+        stderr = remote_result.stderr.strip()
+        if remote_result.returncode == 2:
+            print(f"✗ Branch '{branch}' not found on origin.")
+            sys.exit(1)
         if "Could not resolve host" in stderr or "unable to access" in stderr:
             print("✗ Network error — cannot reach the remote repository.")
         elif "Authentication failed" in stderr or "could not read Username" in stderr:
             print("✗ Authentication failed — check your git credentials or SSH key.")
         else:
-            print("✗ Failed to fetch.")
+            print("✗ Failed to query origin.")
             if stderr:
                 print(f"  {stderr.splitlines()[0]}")
         sys.exit(1)
 
-    # Verify the compare ref actually exists before asking rev-list about it.
-    # Without this, `git rev-list HEAD..origin/<bogus> --count` exits 128 and
-    # (with check=True) raises CalledProcessError, surfacing a Python
-    # traceback. Friendlier to detect-and-report.
-    verify_result = subprocess.run(
-        git_cmd + ["rev-parse", "--verify", "--quiet", compare_branch],
-        cwd=PROJECT_ROOT,
-        capture_output=True,
-        text=True,
-    )
-    if verify_result.returncode != 0:
-        print(f"✗ Branch '{branch}' not found on {compare_branch.split('/', 1)[0]}.")
+    remote_sha = ""
+    for line in (remote_result.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == remote_ref:
+            remote_sha = fields[0]
+            break
+    if not remote_sha:
+        print(f"✗ Branch '{branch}' not found on origin.")
         sys.exit(1)
 
-    if is_shallow:
-        # No history to count across the shallow boundary. Compare tip SHAs and
-        # report presence-only (mirrors the banner's _check_via_local_git).
-        head_sha = subprocess.run(
-            git_cmd + ["rev-parse", "HEAD"],
-            cwd=PROJECT_ROOT, capture_output=True, text=True,
-        ).stdout.strip()
-        target_sha = subprocess.run(
-            git_cmd + ["rev-parse", compare_branch],
-            cwd=PROJECT_ROOT, capture_output=True, text=True,
-        ).stdout.strip()
-        if head_sha and target_sha and head_sha == target_sha:
-            print("✓ Already up to date.")
-        else:
-            print(f"⚕ Update available (behind {compare_branch}).")
-            from hermes_cli.config import recommended_update_command
-
-            print(f"  Run '{recommended_update_command()}' to install.")
-        return
-
-    rev_result = subprocess.run(
-        git_cmd + ["rev-list", f"HEAD..{compare_branch}", "--count"],
+    head_result = subprocess.run(
+        git_cmd + ["rev-parse", "HEAD"],
         cwd=PROJECT_ROOT,
         capture_output=True,
         text=True,
-        check=True,
     )
-    behind = int(rev_result.stdout.strip())
+    head_sha = head_result.stdout.strip() if head_result.returncode == 0 else ""
+    if not head_sha:
+        print("✗ Could not determine the installed revision.")
+        sys.exit(1)
+
+    if head_sha == remote_sha:
+        print("✓ Already up to date.")
+        return
+
+    # An exact count is possible only if the advertised commit is already in
+    # the local object database (for example, a full developer clone). Never
+    # fetch solely to improve presentation; presence-only is the safe fallback.
+    object_result = subprocess.run(
+        git_cmd + ["cat-file", "-e", f"{remote_sha}^{{commit}}"],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    behind = None
+    if object_result.returncode == 0:
+        rev_result = subprocess.run(
+            git_cmd + ["rev-list", f"HEAD..{remote_sha}", "--count"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if rev_result.returncode == 0:
+            try:
+                behind = int(rev_result.stdout.strip())
+            except (TypeError, ValueError):
+                behind = None
 
     if behind == 0:
-        print("✓ Already up to date.")
-    else:
+        print("✓ Already up to date (local checkout includes origin).")
+        return
+    if behind is not None:
         commits_word = "commit" if behind == 1 else "commits"
-        print(f"⚕ Update available: {behind} {commits_word} behind {compare_branch}.")
-        from hermes_cli.config import recommended_update_command
+        print(f"⚕ Update available: {behind} {commits_word} behind {compare_label}.")
+    else:
+        print(f"⚕ Update available (remote tip differs from {compare_label}).")
 
-        print(f"  Run '{recommended_update_command()}' to install.")
+    from hermes_cli.config import recommended_update_command
+
+    print(f"  Run '{recommended_update_command()}' to install.")
 
 
 def _ensure_fhs_path_guard() -> None:
@@ -10714,6 +10736,16 @@ def cmd_update(args):
         )
         return
 
+    # Updating the shared installation is an owner/deployment operation, not
+    # autonomous worker work. Dispatcher and cron subprocesses inherit these
+    # markers, so enforce the boundary in the updater itself.
+    from utils import env_var_enabled
+
+    if os.environ.get("HERMES_KANBAN_TASK") or env_var_enabled("HERMES_CRON_SESSION"):
+        print("✗ Refusing to update Hermes from an autonomous worker context.")
+        print("  Run `hermes update` directly as the installation owner.")
+        sys.exit(2)
+
     gateway_mode = getattr(args, "gateway", False)
 
     # Protect against mid-update terminal disconnects (SIGHUP) and tolerate
@@ -10964,6 +10996,12 @@ def _cmd_update_impl(args, gateway_mode: bool):
         else:
             auto_stash_ref = _stash_local_changes_if_needed(git_cmd, PROJECT_ROOT)
 
+        if not _ensure_shallow_update_ancestry(git_cmd, PROJECT_ROOT, branch):
+            print(
+                "  ⚠ Could not establish a merge base for the shallow checkout; "
+                "the update will remain fail-closed if fast-forwarding is impossible."
+            )
+
         prompt_for_restore = (
             auto_stash_ref is not None
             and not assume_yes
@@ -11076,11 +11114,24 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 text=True,
             )
             if pull_result.returncode != 0:
-                # ff-only failed — local and remote have diverged (e.g. upstream
-                # force-pushed or rebase).  Since local changes are already
-                # stashed, reset to match the remote exactly.
+                # Local-only commits are not protected by the autostash. Never
+                # discard them just because a fast-forward failed; retain the
+                # destructive managed-clone recovery only behind an explicit
+                # option whose name describes the consequence.
+                if not getattr(args, "reset_diverged", False):
+                    print("  ✗ Fast-forward not possible; local history was preserved.")
+                    if pull_result.stderr.strip():
+                        print(f"    {pull_result.stderr.strip().splitlines()[0]}")
+                    print(
+                        "  This checkout has diverged from "
+                        f"origin/{branch}. Integrate the remote changes in a "
+                        "review worktree, or rerun with --reset-diverged only "
+                        "if discarding every local-only commit is intentional."
+                    )
+                    sys.exit(2)
+
                 print(
-                    "  ⚠ Fast-forward not possible (history diverged), resetting to match remote..."
+                    "  ⚠ --reset-diverged requested; resetting to match remote..."
                 )
                 reset_result = subprocess.run(
                     git_cmd + ["reset", "--hard", f"origin/{branch}"],

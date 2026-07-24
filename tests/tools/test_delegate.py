@@ -324,6 +324,62 @@ class TestDelegateTask(unittest.TestCase):
         result = json.loads(delegate_task(tasks=[{"context": "no goal here"}], parent_agent=parent))
         self.assertIn("error", result)
 
+    @patch("tools.delegate_tool._build_child_agent")
+    def test_current_request_gate_denies_unapproved_delegation(self, mock_build):
+        parent = _make_mock_parent()
+        parent._current_user_request = "Summarize this sentence in one line."
+
+        with patch(
+            "hermes_cli.config.load_config_readonly",
+            return_value={"orchestration": {"mode": "explicit_or_complex"}},
+        ):
+            result = json.loads(
+                delegate_task(goal="Do the summary", parent_agent=parent)
+            )
+
+        self.assertIn("error", result)
+        self.assertIn("current-request gate", result["error"])
+        mock_build.assert_not_called()
+
+    @patch("tools.delegate_tool._run_single_child")
+    def test_worker_budget_is_cumulative_across_delegate_calls(self, mock_run):
+        from agent.orchestration_policy import reset_usage_for_tests
+
+        reset_usage_for_tests()
+        mock_run.return_value = {
+            "task_index": 0,
+            "status": "completed",
+            "summary": "Done",
+            "api_calls": 1,
+            "duration_seconds": 0.1,
+        }
+        parent = _make_mock_parent()
+        policy = {
+            "orchestration": {
+                "mode": "explicit_or_complex",
+                "max_workers_per_request": 2,
+            }
+        }
+
+        with patch(
+            "hermes_cli.config.load_config_readonly",
+            return_value=policy,
+        ):
+            first = json.loads(
+                delegate_task(
+                    tasks=[{"goal": "First"}, {"goal": "Second"}],
+                    parent_agent=parent,
+                )
+            )
+            second = json.loads(
+                delegate_task(goal="Third", parent_agent=parent)
+            )
+
+        self.assertEqual(len(first["results"]), 2)
+        self.assertIn("error", second)
+        self.assertIn("request budget exceeded", second["error"])
+        self.assertIn("0 remaining", second["error"])
+
     @patch("tools.delegate_tool._run_single_child")
     def test_single_task_mode(self, mock_run):
         mock_run.return_value = {
